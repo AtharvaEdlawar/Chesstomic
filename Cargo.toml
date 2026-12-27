@@ -1,0 +1,12 @@
+[package]
+name = "rustchess"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+chess = "3.2"
+rfd = "0.15"
+async-channel = "2"
+rodio = { version = "0.20", default-features = false, features = ["vorbis"] }
