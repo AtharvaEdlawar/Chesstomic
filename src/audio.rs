@@ -10,6 +10,7 @@ pub enum SoundEvent {
     Move,
     Castle,
     Check,
+    Capture,
     Checkmate,
     Promotion,
 }
@@ -56,6 +57,7 @@ pub fn play(event: SoundEvent) {
         SoundEvent::Move => include_bytes!("../assets/sounds/move.ogg"),
         SoundEvent::Castle => include_bytes!("../assets/sounds/castle.ogg"),
         SoundEvent::Check => include_bytes!("../assets/sounds/check.ogg"),
+        SoundEvent::Capture => include_bytes!("../assets/sounds/capture.ogg"),
         SoundEvent::Checkmate => include_bytes!("../assets/sounds/checkmate.ogg"),
         SoundEvent::Promotion => include_bytes!("../assets/sounds/promote.ogg"),
     };

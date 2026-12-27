@@ -38,7 +38,6 @@ pieces/
   bK.svg through bP.svg   Black piece artwork used on the board
 ```
 
-
 ---
 
 *Chesstomic is still under development. Even Stockfish can't analyse how long it'll take to finish.*

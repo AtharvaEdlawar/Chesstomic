@@ -1326,6 +1326,14 @@ fn move_sound(before: chess::Board, mv: ChessMove, after: chess::Board) -> Sound
     if mv.get_promotion().is_some() {
         return SoundEvent::Promotion;
     }
+
+    let  is_en_passant = before.piece_on(mv.get_source()) == Some(Piece::Pawn)
+    && mv.get_source().get_file() != mv.get_dest().get_file();
+
+    if before.piece_on(mv.get_dest()).is_some() || is_en_passant {
+        return SoundEvent::Capture;
+    }
+
     if before.piece_on(mv.get_source()) == Some(Piece::King)
         && mv
             .get_source()
@@ -1333,7 +1341,7 @@ fn move_sound(before: chess::Board, mv: ChessMove, after: chess::Board) -> Sound
             .to_index()
             .abs_diff(mv.get_dest().get_file().to_index())
             > 1
-    {
+            {
         return SoundEvent::Castle;
     }
     SoundEvent::Move
