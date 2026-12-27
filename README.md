@@ -38,11 +38,6 @@ pieces/
   bK.svg through bP.svg   Black piece artwork used on the board
 ```
 
-## Checkpoints
-
-See [docs/checkpoints.md](docs/checkpoints.md) for completed implementation milestones and verification status.
-
-For the engine workflow, UCI settings, performance tradeoffs, and comparison questions, see [docs/stockfish-analysis.md](docs/stockfish-analysis.md).
 
 ---
 
