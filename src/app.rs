@@ -43,6 +43,7 @@ struct ReviewApp {
     game: Game,
     current_ply: usize,
     selected: Option<Square>,
+    pending_promotion: Option<(Square, Square)>,
     drag_source: Option<Square>,
     drag_start_position: Option<Point<Pixels>>,
     drag_position: Option<Point<Pixels>>,
@@ -332,6 +333,7 @@ impl ReviewApp {
         let checkmated_king = (position.status() == BoardStatus::Checkmate)
             .then(|| position.king_square(position.side_to_move()));
         let mut board = div()
+            .relative()
             .w(px(board_size))
             .h(px(board_size))
             .flex()
@@ -427,7 +429,7 @@ impl ReviewApp {
             }
             board = board.child(rank_row);
         }
-        board
+        board.child(self.promotion_picker(cx, board_size, piece_size))
     }
 
     fn drag_overlay(&self, piece_size: f32) -> impl IntoElement {
@@ -665,6 +667,7 @@ impl ReviewApp {
     }
 
     fn navigate_to(&mut self, ply: usize) {
+        self.pending_promotion = None;
         let next_ply = ply.min(self.game.moves.len());
         if next_ply == self.current_ply {
             return;
@@ -1029,20 +1032,36 @@ impl ReviewApp {
         else {
             return false;
         };
+        if chosen.get_promotion().is_some() {
+            // Wait for the player to pick a piece
+            self.pending_promotion = Some((source, destination));
+            self.selected = None;
+            self.drag_source = None;
+            self.drag_start_position = None;
+            self.drag_position = None;
+            cx.notify();
+        } else {
+            self.commit_move(chosen, cx);
+        }
+        true
+    }
+
+    fn choose_promotion(&mut self, piece: Piece, cx: &mut Context<Self>) {
+        let Some((source, destination)) = self.pending_promotion.take() else {
+            return;
+        };
+        self.commit_move(ChessMove::new(source, destination, Some(piece)), cx);
+    }
+
+    fn commit_move(&mut self, chosen: ChessMove, cx: &mut Context<Self>) {
+        let board = self.game.positions[self.current_ply];
         let previous_eval = self.eval_at(self.current_ply);
         self.game.truncate_at(self.current_ply);
-        let chosen = if chosen.get_promotion().is_some() {
-            ChessMove::new(source, destination, Some(Piece::Queen))
-        } else {
-            chosen
-        };
         let next_board = board.make_move_new(chosen);
         audio::play(move_sound(board, chosen, next_board));
         self.game.positions.push(next_board);
         self.game.moves.push(chosen);
-        self.game
-            .san_moves
-            .push(format!("{}{}", chosen.get_source(), chosen.get_dest()));
+        self.game.san_moves.push(uci_move(&chosen));
         self.current_ply += 1;
         self.eval_transition_from = previous_eval;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
@@ -1058,7 +1077,107 @@ impl ReviewApp {
         self.analysis.truncate(self.current_ply);
         self.analysis.push(None);
         cx.notify();
-        true
+    }
+
+    fn cancel_promotion(&mut self, cx: &mut Context<Self>) {
+        if self.pending_promotion.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn promotion_picker(
+        &self,
+        cx: &mut Context<Self>,
+        board_size: f32,
+        piece_size: f32,
+    ) -> impl IntoElement {
+        let Some((_, destination)) = self.pending_promotion else {
+            return div().into_any_element();
+        };
+        let side = self.game.positions[self.current_ply].side_to_move();
+        let col = destination.get_file().to_index();
+        let at_top = destination.get_rank() == chess::Rank::Eighth;
+        let square_size = (board_size - 2.0) / 8.0;
+        let order = if at_top {
+            [Piece::Queen, Piece::Rook, Piece::Bishop, Piece::Knight]
+        } else {
+            [Piece::Knight, Piece::Bishop, Piece::Rook, Piece::Queen]
+        };
+
+        let mut column = div()
+            .absolute()
+            .left(px(col as f32 * square_size))
+            .w(px(square_size))
+            .flex()
+            .flex_col()
+            .bg(rgb(0xf2ead8))
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(0x465249))
+            .shadow_lg()
+            .occlude();
+        column = if at_top {
+            column.top_0()
+        } else {
+            column.bottom_0()
+        };
+
+        let cancel_btn = div()
+            .id("promote-cancel")
+            .h(px((square_size * 0.42).clamp(22.0, 32.0)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0xe3e6df))
+            .text_color(rgb(0x28332c))
+            .text_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0xd0d5cc)))
+            .on_click(cx.listener(|app, _, _, cx| app.cancel_promotion(cx)))
+            .child("×");
+
+        let mut piece_buttons = Vec::with_capacity(4);
+        for piece in order {
+            piece_buttons.push(
+                div()
+                    .id(format!("promote-{piece:?}"))
+                    .w_full()
+                    .h(px(square_size))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xc4cdbb)))
+                    .on_click(cx.listener(move |app, _, _, cx| app.choose_promotion(piece, cx)))
+                    .child(piece_token(piece, side, piece_size)),
+            );
+        }
+
+        if at_top {
+            column = column.children(piece_buttons).child(cancel_btn);
+        } else {
+            column = column.child(cancel_btn).children(piece_buttons);
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("promotion-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(gpui::rgba(0x00000044))
+                    .occlude()
+                    .on_click(cx.listener(|app, _, _, cx| app.cancel_promotion(cx))),
+            )
+            .child(column)
+            .into_any_element()
     }
 
     fn open_pgn(&mut self, cx: &mut Context<Self>) {
@@ -1105,6 +1224,7 @@ impl ReviewApp {
     fn load_pgn_text(&mut self, text: &str, path: Option<PathBuf>, cx: &mut Context<Self>) {
         match Game::parse_pgn(text) {
             Ok(game) => {
+                self.pending_promotion = None;
                 let previous_eval = self.eval_at(self.current_ply);
                 self.current_ply = 0;
                 self.selected = None;
@@ -1326,9 +1446,8 @@ fn move_sound(before: chess::Board, mv: ChessMove, after: chess::Board) -> Sound
     if mv.get_promotion().is_some() {
         return SoundEvent::Promotion;
     }
-
-    let  is_en_passant = before.piece_on(mv.get_source()) == Some(Piece::Pawn)
-    && mv.get_source().get_file() != mv.get_dest().get_file();
+    let is_en_passant = before.piece_on(mv.get_source()) == Some(Piece::Pawn)
+        && mv.get_source().get_file() != mv.get_dest().get_file();
 
     if before.piece_on(mv.get_dest()).is_some() || is_en_passant {
         return SoundEvent::Capture;
@@ -1341,7 +1460,7 @@ fn move_sound(before: chess::Board, mv: ChessMove, after: chess::Board) -> Sound
             .to_index()
             .abs_diff(mv.get_dest().get_file().to_index())
             > 1
-            {
+    {
         return SoundEvent::Castle;
     }
     SoundEvent::Move
@@ -1505,6 +1624,7 @@ pub fn run() {
                         game: Game::start_position(),
                         current_ply: 0,
                         selected: None,
+                        pending_promotion: None,
                         drag_source: None,
                         drag_start_position: None,
                         drag_position: None,
