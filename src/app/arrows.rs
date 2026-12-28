@@ -1,8 +1,7 @@
 use super::ReviewApp;
 use chess::Square;
 use gpui::{
-    Bounds, Context, IntoElement, PathBuilder, Pixels, Styled, Window, canvas, div, point, px,
-    rgba,
+    Bounds, Context, IntoElement, PathBuilder, Pixels, Styled, Window, canvas, div, point, px, rgba,
 };
 
 impl ReviewApp {
@@ -11,7 +10,11 @@ impl ReviewApp {
             (Some(from), Some(to)) if is_valid_arrow(from, to) => Some((from, to)),
             _ => None,
         };
-        if self.arrows.is_empty() && preview.is_none() {
+        let best_move = self
+            .current_analysis()
+            .and_then(|analysis| analysis.candidates.first())
+            .and_then(|candidate| parse_uci_move(&candidate.best_move));
+        if self.arrows.is_empty() && preview.is_none() && best_move.is_none() {
             return div().into_any_element();
         }
         let committed = self.arrows.clone();
@@ -20,6 +23,9 @@ impl ReviewApp {
             move |bounds, _, window, _| {
                 for &(from, to) in &committed {
                     paint_arrow(window, bounds, from, to, rgba(0xf5a623cc));
+                }
+                if let Some((from, to)) = best_move {
+                    paint_arrow(window, bounds, from, to, rgba(0x4ccf82dd));
                 }
                 if let Some((from, to)) = preview {
                     if !committed.contains(&(from, to)) {
@@ -73,12 +79,37 @@ impl ReviewApp {
     }
 }
 
+fn parse_uci_move(value: &str) -> Option<(Square, Square)> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let parse_square = |file: u8, rank: u8| {
+        if !(b'a'..=b'h').contains(&file) || !(b'1'..=b'8').contains(&rank) {
+            return None;
+        }
+        let bytes = [file, rank];
+        let name = std::str::from_utf8(&bytes).ok()?;
+        name.parse::<Square>().ok()
+    };
+    Some((
+        parse_square(bytes[0], bytes[1])?,
+        parse_square(bytes[2], bytes[3])?,
+    ))
+}
+
 fn is_valid_arrow(from: Square, to: Square) -> bool {
     if from == to {
         return false;
     }
-    let df = from.get_file().to_index().abs_diff(to.get_file().to_index());
-    let dr = from.get_rank().to_index().abs_diff(to.get_rank().to_index());
+    let df = from
+        .get_file()
+        .to_index()
+        .abs_diff(to.get_file().to_index());
+    let dr = from
+        .get_rank()
+        .to_index()
+        .abs_diff(to.get_rank().to_index());
     df == 0 || dr == 0 || df == dr || (df == 1 && dr == 2) || (df == 2 && dr == 1)
 }
 
@@ -111,8 +142,14 @@ fn paint_arrow(
     let start_offset = square_size * 0.24;
     let tip_pullback = square_size * 0.04;
 
-    let df = from.get_file().to_index().abs_diff(to.get_file().to_index());
-    let dr = from.get_rank().to_index().abs_diff(to.get_rank().to_index());
+    let df = from
+        .get_file()
+        .to_index()
+        .abs_diff(to.get_file().to_index());
+    let dr = from
+        .get_rank()
+        .to_index()
+        .abs_diff(to.get_rank().to_index());
     let is_knight = (df == 1 && dr == 2) || (df == 2 && dr == 1);
 
     let pt = |x: f32, y: f32| point(px(x), px(y));
@@ -185,7 +222,7 @@ fn paint_arrow(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_arrow;
+    use super::{is_valid_arrow, parse_uci_move};
     use chess::Square;
 
     #[test]
@@ -204,5 +241,12 @@ mod tests {
         // Invalid shapes
         assert!(!is_valid_arrow(Square::A1, Square::B4));
         assert!(!is_valid_arrow(Square::D4, Square::F7));
+    }
+
+    #[test]
+    fn parses_uci_best_moves_including_promotion_suffixes() {
+        assert_eq!(parse_uci_move("e2e4"), Some((Square::E2, Square::E4)));
+        assert_eq!(parse_uci_move("a7a8q"), Some((Square::A7, Square::A8)));
+        assert_eq!(parse_uci_move("oops"), None);
     }
 }

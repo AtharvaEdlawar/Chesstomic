@@ -55,6 +55,9 @@ impl ReviewApp {
                 self.arrow_hover = None;
                 let previous_eval = self.eval_at(self.current_ply);
                 self.current_ply = 0;
+                self.cancel_live_analysis();
+                self.active_variation = None;
+                self.variations = crate::variations::VariationTree::default();
                 self.selected = None;
                 self.game = game;
                 self.pgn_path = path;
@@ -62,11 +65,15 @@ impl ReviewApp {
                 self.invalidate_analysis_run();
                 self.analysis = vec![None; self.game.positions.len()];
                 self.eval_transition_from = previous_eval;
+                self.eval_transition_label = "--".into();
                 self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
                 self.analysis_progress = None;
                 self.analysis_error = None;
                 self.notice = "PGN loaded".into();
                 self.notice_is_error = false;
+                if self.live_analysis_enabled {
+                    self.start_live_analysis(cx);
+                }
             }
             Err(error) => {
                 self.notice = error;

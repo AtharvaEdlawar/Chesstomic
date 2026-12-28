@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-const MULTI_PV: usize = 2;
+const MULTI_PV: usize = 3;
 const WORKER_HASH_MB: usize = 32;
 
 #[derive(Clone, Debug)]

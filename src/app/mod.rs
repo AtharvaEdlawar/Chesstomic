@@ -5,10 +5,11 @@ mod panels;
 mod pgn;
 
 use crate::{
-    audio::{self, SoundEvent},
+    audio::SoundEvent,
     book, engine,
     game::Game,
     move_labels::{self, MoveLabel},
+    variations::{PositionRef, VariationTree},
 };
 use chess::{BoardStatus, ChessMove, Color, Piece, Square};
 use gpui::{
@@ -26,6 +27,8 @@ const MIN_BOARD_SIZE: f32 = 220.0;
 struct ReviewApp {
     game: Game,
     current_ply: usize,
+    variations: VariationTree,
+    active_variation: Option<usize>,
     selected: Option<Square>,
     pending_promotion: Option<(Square, Square)>,
     arrows: Vec<(Square, Square)>,
@@ -45,7 +48,12 @@ struct ReviewApp {
     next_analysis_run_id: u64,
     active_analysis_run_id: Option<u64>,
     analysis_cancel: Option<Arc<AtomicBool>>,
+    live_analysis_enabled: bool,
+    live_analysis_cancel: Option<Arc<AtomicBool>>,
+    active_live_run_id: Option<u64>,
+    live_analysis_error: Option<String>,
     eval_transition_from: f32,
+    eval_transition_label: String,
     eval_transition_id: u64,
     notice: String,
     notice_is_error: bool,
@@ -61,7 +69,12 @@ impl Render for ReviewApp {
         let piece_size = board_size / 8.0 * 0.93;
         let move_list_max_height = (viewport_height * 0.42).clamp(180.0, 430.0);
         let right_panel_max_height = (viewport_height - 168.0).max(260.0);
-        let move_label = if self.current_ply == 0 {
+        let move_label = if let Some(id) = self.active_variation {
+            self.variations
+                .node(id)
+                .map(|node| format!("Variation: {}", uci_move(&node.mv)))
+                .unwrap_or_else(|| "Variation".to_string())
+        } else if self.current_ply == 0 {
             "Start position".to_string()
         } else {
             format!(
@@ -164,6 +177,130 @@ impl Render for ReviewApp {
 }
 
 impl ReviewApp {
+    pub(super) fn current_position_ref(&self) -> PositionRef {
+        self.active_variation
+            .map(PositionRef::Variation)
+            .unwrap_or(PositionRef::Mainline(self.current_ply))
+    }
+
+    pub(super) fn current_board(&self) -> chess::Board {
+        match self.current_position_ref() {
+            PositionRef::Mainline(ply) => self.game.positions[ply],
+            PositionRef::Variation(id) => self
+                .variations
+                .node(id)
+                .map(|node| node.board)
+                .unwrap_or(self.game.positions[self.current_ply]),
+        }
+    }
+
+    pub(super) fn current_analysis(&self) -> Option<&engine::Analysis> {
+        match self.current_position_ref() {
+            PositionRef::Mainline(ply) => self.analysis.get(ply).and_then(Option::as_ref),
+            PositionRef::Variation(id) => self
+                .variations
+                .node(id)
+                .and_then(|node| node.analysis.as_ref()),
+        }
+    }
+
+    pub(super) fn analysis_at(&self, position: PositionRef) -> Option<&engine::Analysis> {
+        match position {
+            PositionRef::Mainline(ply) => self.analysis.get(ply).and_then(Option::as_ref),
+            PositionRef::Variation(id) => self
+                .variations
+                .node(id)
+                .and_then(|node| node.analysis.as_ref()),
+        }
+    }
+
+    pub(super) fn current_move_label(&self) -> Option<MoveLabel> {
+        let PositionRef::Variation(id) = self.current_position_ref() else {
+            return self
+                .move_review_data()
+                .0
+                .get(self.current_ply.checked_sub(1)?)
+                .copied()
+                .flatten();
+        };
+        let node = self.variations.node(id)?;
+        let before = self.analysis_at(node.parent)?;
+        let after = node.analysis.as_ref()?;
+        move_labels::classify_move(
+            !node.board.side_to_move(),
+            &uci_move(&node.mv),
+            before,
+            after,
+            None,
+        )
+        .map(|assessment| assessment.label)
+    }
+
+    pub(super) fn current_last_move(&self) -> Option<ChessMove> {
+        match self.current_position_ref() {
+            PositionRef::Mainline(ply) => ply
+                .checked_sub(1)
+                .and_then(|index| self.game.moves.get(index))
+                .copied(),
+            PositionRef::Variation(id) => self.variations.node(id).map(|node| node.mv),
+        }
+    }
+
+    pub(super) fn current_eval(&self) -> f32 {
+        if let Some(analysis) = self.current_analysis() {
+            return analysis.white_advantage();
+        }
+        match self.current_board().status() {
+            BoardStatus::Checkmate if self.current_board().side_to_move() == Color::White => 0.0,
+            BoardStatus::Checkmate => 1.0,
+            BoardStatus::Stalemate => 0.5,
+            BoardStatus::Ongoing => 0.5,
+        }
+    }
+
+    pub(super) fn current_eval_label(&self) -> String {
+        match self.current_board().status() {
+            BoardStatus::Checkmate if self.current_board().side_to_move() == Color::White => {
+                "-M".into()
+            }
+            BoardStatus::Checkmate => "M".into(),
+            BoardStatus::Stalemate => "0.00".into(),
+            BoardStatus::Ongoing => self
+                .current_analysis()
+                .map(engine::Analysis::score_label)
+                .unwrap_or_else(|| self.eval_transition_label.clone()),
+        }
+    }
+
+    pub(super) fn current_line(&self) -> (usize, Vec<(PositionRef, ChessMove)>) {
+        match self.active_variation {
+            None => (
+                0,
+                self.game
+                    .moves
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(index, mv)| (PositionRef::Mainline(index + 1), mv))
+                    .collect(),
+            ),
+            Some(id) => {
+                let Some((base_ply, ids)) = self.variations.path_ids_from_mainline(id) else {
+                    return (0, Vec::new());
+                };
+                let line = ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        self.variations
+                            .node(id)
+                            .map(|node| (PositionRef::Variation(id), node.mv))
+                    })
+                    .collect();
+                (base_ply, line)
+            }
+        }
+    }
+
     fn move_review_data(&self) -> (Vec<Option<MoveLabel>>, Vec<Option<String>>, Option<String>) {
         let assessments =
             move_labels::assess_game(&self.game.moves, &self.game.positions, &self.analysis);
@@ -211,29 +348,115 @@ impl ReviewApp {
             .map_or(0.5, engine::Analysis::white_advantage)
     }
 
-    fn navigate_to(&mut self, ply: usize) {
-        self.pending_promotion = None;
+    pub(super) fn toggle_live_analysis(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.live_analysis_enabled == enabled {
+            return;
+        }
+        self.live_analysis_enabled = enabled;
+        self.cancel_live_analysis();
+        self.live_analysis_error = None;
+        if enabled {
+            self.start_live_analysis(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn navigate_to(&mut self, ply: usize, cx: &mut Context<Self>) {
+        let next_ply = ply.min(self.game.moves.len());
+        if next_ply == self.current_ply && self.active_variation.is_none() {
+            return;
+        }
+        let previous_eval = self.current_eval();
+        let previous_eval_label = self.current_eval_label();
+        self.cancel_live_analysis();
+        self.active_variation = None;
+        self.current_ply = next_ply;
         self.arrows.clear();
         self.arrow_start = None;
         self.arrow_hover = None;
-        let next_ply = ply.min(self.game.moves.len());
-        if next_ply == self.current_ply {
+        self.finish_position_navigation(previous_eval, previous_eval_label, cx);
+    }
+
+    pub(super) fn navigate_to_variation(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.variations.node(id).is_none() {
             return;
         }
-        if next_ply > self.current_ply {
-            if self.game.ended_by_resignation && next_ply == self.game.moves.len() {
-                audio::play(SoundEvent::Checkmate);
-            } else if let (Some(mv), Some(before), Some(after)) = (
-                self.game.moves.get(next_ply - 1),
-                self.game.positions.get(next_ply - 1),
-                self.game.positions.get(next_ply),
-            ) {
-                audio::play(move_sound(*before, *mv, *after));
-            }
+        let previous_eval = self.current_eval();
+        let previous_eval_label = self.current_eval_label();
+        self.cancel_live_analysis();
+        self.active_variation = Some(id);
+        if let Some((base_ply, _)) = self.variations.path_from_mainline(id) {
+            self.current_ply = base_ply;
         }
-        self.eval_transition_from = self.eval_at(self.current_ply);
-        self.current_ply = next_ply;
+        self.arrows.clear();
+        self.arrow_start = None;
+        self.arrow_hover = None;
+        self.finish_position_navigation(previous_eval, previous_eval_label, cx);
+    }
+
+    pub(super) fn step_previous(&mut self, cx: &mut Context<Self>) {
+        let previous_eval = self.current_eval();
+        let previous_eval_label = self.current_eval_label();
+        self.cancel_live_analysis();
+        if let Some(id) = self.active_variation {
+            if let Some(node) = self.variations.node(id) {
+                match node.parent {
+                    PositionRef::Mainline(ply) => {
+                        self.active_variation = None;
+                        self.current_ply = ply;
+                    }
+                    PositionRef::Variation(parent) => self.active_variation = Some(parent),
+                }
+            }
+        } else {
+            self.current_ply = self.current_ply.saturating_sub(1);
+        }
+        self.finish_position_navigation(previous_eval, previous_eval_label, cx);
+    }
+
+    pub(super) fn step_next(&mut self, cx: &mut Context<Self>) {
+        let previous_eval = self.current_eval();
+        let previous_eval_label = self.current_eval_label();
+        self.cancel_live_analysis();
+        let parent = self.current_position_ref();
+        if let Some(child) = self.variations.child_after(parent) {
+            self.active_variation = Some(child);
+        } else if self.active_variation.is_none() {
+            self.current_ply = (self.current_ply + 1).min(self.game.moves.len());
+        }
+        self.finish_position_navigation(previous_eval, previous_eval_label, cx);
+    }
+
+    pub(super) fn back_to_game(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.active_variation else {
+            return;
+        };
+        let Some((base_ply, _)) = self.variations.path_from_mainline(id) else {
+            return;
+        };
+        let previous_eval = self.current_eval();
+        let previous_eval_label = self.current_eval_label();
+        self.cancel_live_analysis();
+        self.active_variation = None;
+        self.current_ply = base_ply;
+        self.finish_position_navigation(previous_eval, previous_eval_label, cx);
+    }
+
+    fn finish_position_navigation(
+        &mut self,
+        previous_eval: f32,
+        previous_eval_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = None;
+        self.pending_promotion = None;
+        self.eval_transition_from = previous_eval;
+        self.eval_transition_label = previous_eval_label;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
+        if self.live_analysis_enabled {
+            self.start_live_analysis(cx);
+        }
+        cx.notify();
     }
 
     fn action_button<F>(
@@ -261,7 +484,7 @@ impl ReviewApp {
             .child(label)
     }
 
-    fn move_text(&self, index: usize) -> String {
+    pub(super) fn move_text(&self, index: usize) -> String {
         self.game.san_moves[index].clone()
     }
 }
@@ -372,6 +595,8 @@ pub fn run() {
                     cx.new(move |_| ReviewApp {
                         game: Game::start_position(),
                         current_ply: 0,
+                        variations: VariationTree::default(),
+                        active_variation: None,
                         selected: None,
                         pending_promotion: None,
                         arrows: Vec::new(),
@@ -391,7 +616,12 @@ pub fn run() {
                         next_analysis_run_id: 1,
                         active_analysis_run_id: None,
                         analysis_cancel: None,
+                        live_analysis_enabled: false,
+                        live_analysis_cancel: None,
+                        active_live_run_id: None,
+                        live_analysis_error: None,
                         eval_transition_from: 0.5,
+                        eval_transition_label: "--".into(),
                         eval_transition_id: 0,
                         notice: String::new(),
                         notice_is_error: false,

@@ -1,4 +1,4 @@
-use super::{ReviewApp, blend_rgb, move_label_icon, move_label_square_color, move_sound, uci_move};
+use super::{ReviewApp, blend_rgb, move_label_icon, move_label_square_color, move_sound};
 use crate::{audio, game};
 use chess::{BoardStatus, ChessMove, Color, MoveGen, Piece, Square};
 use gpui::{
@@ -15,13 +15,10 @@ impl ReviewApp {
         board_size: f32,
         piece_size: f32,
     ) -> impl IntoElement {
-        let position = self.game.positions[self.current_ply];
-        let (display_labels, _, _) = self.move_review_data();
-        let selected_move_index = self.current_ply.checked_sub(1);
-        let last_move = selected_move_index.and_then(|index| self.game.moves.get(index));
-        let selected_destination = last_move.map(ChessMove::get_dest);
-        let selected_label =
-            selected_move_index.and_then(|index| display_labels.get(index).copied().flatten());
+        let position = self.current_board();
+        let last_move = self.current_last_move();
+        let selected_destination = last_move.map(|mv| mv.get_dest());
+        let selected_label = self.current_move_label();
         let checkmated_king = (position.status() == BoardStatus::Checkmate)
             .then(|| position.king_square(position.side_to_move()));
         let mut board = div()
@@ -147,7 +144,7 @@ impl ReviewApp {
         let Some(source) = self.drag_source else {
             return div().into_any_element();
         };
-        let board = self.game.positions[self.current_ply];
+        let board = self.current_board();
         let (Some(piece), Some(side)) = (board.piece_on(source), board.color_on(source)) else {
             return div().into_any_element();
         };
@@ -162,12 +159,10 @@ impl ReviewApp {
     }
 
     fn click_square(&mut self, square: Square, cx: &mut Context<Self>) {
-        if self.analysis_progress.is_some()
-            || self.game.positions[self.current_ply].status() != BoardStatus::Ongoing
-        {
+        if self.current_board().status() != BoardStatus::Ongoing {
             return;
         }
-        let board = self.game.positions[self.current_ply];
+        let board = self.current_board();
         if let Some(source) = self.selected {
             if source != square && self.move_piece(source, square, cx) {
                 self.drag_source = None;
@@ -189,21 +184,18 @@ impl ReviewApp {
         self.drag_source = None;
         self.drag_start_position = None;
         self.drag_position = None;
-        let cleared_arrows = !self.arrows.is_empty()
-            || self.arrow_start.is_some()
-            || self.arrow_hover.is_some();
+        let cleared_arrows =
+            !self.arrows.is_empty() || self.arrow_start.is_some() || self.arrow_hover.is_some();
         self.arrows.clear();
         self.arrow_start = None;
         self.arrow_hover = None;
-        if self.analysis_progress.is_some()
-            || self.game.positions[self.current_ply].status() != BoardStatus::Ongoing
-        {
+        if self.current_board().status() != BoardStatus::Ongoing {
             if cleared_arrows {
                 cx.notify();
             }
             return;
         }
-        let board = self.game.positions[self.current_ply];
+        let board = self.current_board();
         if board.color_on(square) == Some(board.side_to_move()) {
             self.drag_source = Some(square);
             self.drag_start_position = Some(position);
@@ -220,7 +212,7 @@ impl ReviewApp {
         };
         self.drag_start_position = None;
         self.drag_position = None;
-        if self.analysis_progress.is_some() || source == destination {
+        if source == destination {
             cx.notify();
             return;
         }
@@ -256,7 +248,7 @@ impl ReviewApp {
     }
 
     fn move_piece(&mut self, source: Square, destination: Square, cx: &mut Context<Self>) -> bool {
-        let board = self.game.positions[self.current_ply];
+        let board = self.current_board();
         let Some(chosen) = MoveGen::new_legal(&board)
             .find(|mv| mv.get_source() == source && mv.get_dest() == destination)
         else {
@@ -284,28 +276,29 @@ impl ReviewApp {
     }
 
     fn commit_move(&mut self, chosen: ChessMove, cx: &mut Context<Self>) {
-        let board = self.game.positions[self.current_ply];
-        let previous_eval = self.eval_at(self.current_ply);
-        self.game.truncate_at(self.current_ply);
+        let board = self.current_board();
+        let previous_eval = self.current_eval();
+        let previous_eval_label = self.current_eval_label();
+        let parent = self.current_position_ref();
         let next_board = board.make_move_new(chosen);
         audio::play(move_sound(board, chosen, next_board));
-        self.game.positions.push(next_board);
-        self.game.moves.push(chosen);
-        self.game.san_moves.push(uci_move(&chosen));
-        self.current_ply += 1;
+        let variation_id = self.variations.append(parent, chosen, next_board);
+        self.active_variation = Some(variation_id);
         self.eval_transition_from = previous_eval;
+        self.eval_transition_label = previous_eval_label;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
         self.pgn_path = None;
         self.pgn_loaded = false;
-        self.game.ended_by_resignation = false;
         self.selected = None;
         self.drag_source = None;
         self.drag_start_position = None;
         self.drag_position = None;
         self.invalidate_analysis_run();
         self.analysis_error = None;
-        self.analysis.truncate(self.current_ply);
-        self.analysis.push(None);
+        self.live_analysis_error = None;
+        if self.live_analysis_enabled {
+            self.start_live_analysis(cx);
+        }
         cx.notify();
     }
 
@@ -324,7 +317,7 @@ impl ReviewApp {
         let Some((_, destination)) = self.pending_promotion else {
             return div().into_any_element();
         };
-        let side = self.game.positions[self.current_ply].side_to_move();
+        let side = self.current_board().side_to_move();
         let col = destination.get_file().to_index();
         let at_top = destination.get_rank() == chess::Rank::Eighth;
         let square_size = (board_size - 2.0) / 8.0;

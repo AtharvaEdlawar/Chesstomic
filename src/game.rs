@@ -9,6 +9,7 @@ pub struct Game {
     pub white: String,
     pub black: String,
     pub started_from_custom_fen: bool,
+    #[allow(dead_code)] // Parsed PGN termination metadata retained for result/sound handling.
     pub ended_by_resignation: bool,
 }
 
@@ -108,12 +109,6 @@ impl Game {
             started_from_custom_fen,
             ended_by_resignation,
         })
-    }
-
-    pub fn truncate_at(&mut self, ply: usize) {
-        self.moves.truncate(ply);
-        self.san_moves.truncate(ply);
-        self.positions.truncate(ply + 1);
     }
 }
 

@@ -67,17 +67,28 @@ impl ReviewApp {
     }
 
     pub(super) fn eval_bar(&self, eval_bar_height: f32) -> impl IntoElement {
-        let board = self.game.positions[self.current_ply];
-        let analysis = self.analysis.get(self.current_ply).and_then(Option::as_ref);
-        let is_unknown = board.status() == BoardStatus::Ongoing && analysis.is_none();
+        let board = self.current_board();
+        let analysis = self.current_analysis();
+        let is_waiting_for_live_analysis = board.status() == BoardStatus::Ongoing
+            && analysis.is_none()
+            && self.active_live_run_id.is_some();
+        let is_unknown = board.status() == BoardStatus::Ongoing
+            && analysis.is_none()
+            && !is_waiting_for_live_analysis;
         let (white_advantage, score) = match board.status() {
             BoardStatus::Checkmate if board.side_to_move() == Color::White => (0.0, "-M".into()),
             BoardStatus::Checkmate => (1.0, "M".into()),
             BoardStatus::Stalemate => (0.5, "0.00".into()),
             BoardStatus::Ongoing => (
-                analysis.map_or(0.5, engine::Analysis::white_advantage),
+                analysis.map_or(self.eval_transition_from, engine::Analysis::white_advantage),
                 analysis.map_or_else(
-                    || "--".to_string(),
+                    || {
+                        if is_waiting_for_live_analysis {
+                            self.eval_transition_label.clone()
+                        } else {
+                            "--".to_string()
+                        }
+                    },
                     |result| match result.terminal {
                         Some(engine::TerminalResult::WhiteWins) => "M".into(),
                         Some(engine::TerminalResult::BlackWins) => "-M".into(),
@@ -163,6 +174,8 @@ impl ReviewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (display_labels, suggestions, opening_summary) = self.move_review_data();
+        let (base_ply, line) = self.current_line();
+        let is_variation = self.active_variation.is_some();
         let mut list = div()
             .id("move-list")
             .max_h(px(move_list_max_height))
@@ -170,25 +183,42 @@ impl ReviewApp {
             .flex()
             .flex_wrap()
             .gap_2();
-        for index in 0..self.game.moves.len() {
-            if index % 2 == 0 {
+        for (index, (position_ref, mv)) in line.iter().enumerate() {
+            let position_ref = *position_ref;
+            let mv = *mv;
+            let ply_number = base_ply + index + 1;
+            if ply_number % 2 == 1 {
                 list = list.child(
                     div()
                         .text_sm()
                         .text_color(rgb(0x9ba69e))
-                        .child(format!("{}.", index / 2 + 1)),
+                        .child(format!("{}.", (ply_number + 1) / 2)),
                 );
             }
-            let label = self.move_text(index);
-            let active = index + 1 == self.current_ply;
-            let move_label = display_labels.get(index).copied().flatten();
+            let label = if is_variation {
+                super::uci_move(&mv)
+            } else {
+                self.move_text(index)
+            };
+            let active = position_ref == self.current_position_ref();
+            let move_label = if is_variation {
+                self.variations
+                    .node(match position_ref {
+                        crate::variations::PositionRef::Variation(id) => id,
+                        _ => usize::MAX,
+                    })
+                    .and_then(|node| node.analysis.as_ref())
+                    .and_then(|_| active.then_some(self.current_move_label()).flatten())
+            } else {
+                display_labels.get(index).copied().flatten()
+            };
             let mut move_contents = div().flex().items_center().gap_1();
             if let Some(move_label) = move_label {
                 move_contents = move_contents.child(move_label_icon(move_label, 16.0));
             }
             move_contents = move_contents.child(label);
             let mut tile = div()
-                .id(format!("move-{index}"))
+                .id(format!("move-{ply_number}-{index}"))
                 .px_2()
                 .rounded_sm()
                 .text_sm()
@@ -198,12 +228,20 @@ impl ReviewApp {
                 .gap_1()
                 .cursor_pointer()
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.navigate_to(index + 1);
+                    match position_ref {
+                        crate::variations::PositionRef::Mainline(ply) => app.navigate_to(ply, cx),
+                        crate::variations::PositionRef::Variation(id) => {
+                            app.navigate_to_variation(id, cx)
+                        }
+                    }
                     app.selected = None;
                     cx.notify();
                 }))
                 .child(move_contents);
-            if let Some(better_move) = suggestions.get(index).and_then(Option::as_ref) {
+            if let Some(better_move) = (!is_variation)
+                .then(|| suggestions.get(index).and_then(Option::as_ref))
+                .flatten()
+            {
                 tile = tile.child(
                     div()
                         .text_xs()
@@ -213,7 +251,7 @@ impl ReviewApp {
             }
             list = list.child(if active { tile.bg(rgb(0x2b4732)) } else { tile });
         }
-        if self.game.moves.is_empty() {
+        if line.is_empty() && !is_variation && self.game.moves.is_empty() {
             list = list.child(
                 div()
                     .text_sm()
@@ -221,7 +259,7 @@ impl ReviewApp {
                     .child("Open a PGN file to load its moves."),
             );
         }
-        div()
+        let mut panel = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -241,10 +279,17 @@ impl ReviewApp {
                 div()
                     .text_xs()
                     .text_color(rgb(0x9fc9a9))
-                    .child(opening_summary.unwrap_or_default()),
+                    .child(if is_variation {
+                        format!("Variation from move {}", (base_ply + 1) / 2)
+                    } else {
+                        opening_summary.unwrap_or_default()
+                    }),
             )
-            .child(self.feedback())
-            .child(self.move_label_counts(&display_labels))
+            .child(self.feedback());
+        if !is_variation {
+            panel = panel.child(self.move_label_counts(&display_labels));
+        }
+        panel
             .child(
                 div()
                     .flex()
@@ -254,7 +299,48 @@ impl ReviewApp {
                     .child(self.control_button(">", "next", cx))
                     .child(self.control_button(">|", "last", cx)),
             )
+            .child(if is_variation {
+                self.action_button("Back to game", "back-to-game", cx, |app, cx| {
+                    app.back_to_game(cx)
+                })
+                .into_any_element()
+            } else {
+                div().into_any_element()
+            })
+            .child(self.variation_choices(cx))
             .child(list)
+    }
+
+    fn variation_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let choices = self.variations.moves_from(self.current_position_ref());
+        if choices.is_empty() {
+            return div().into_any_element();
+        }
+        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        row = row.child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x9ba69e))
+                .child("Side lines:"),
+        );
+        for (id, mv) in choices {
+            let text = super::uci_move(&mv);
+            row = row.child(
+                div()
+                    .id(format!("variation-choice-{id}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(0x252d27))
+                    .hover(|style| style.bg(rgb(0x344238)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.navigate_to_variation(id, cx);
+                    }))
+                    .child(text),
+            );
+        }
+        row.into_any_element()
     }
 
     fn move_label_counts(&self, labels: &[Option<MoveLabel>]) -> impl IntoElement {
@@ -323,8 +409,8 @@ impl ReviewApp {
     }
 
     pub(super) fn engine_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let board = self.game.positions[self.current_ply];
-        let current = self.analysis.get(self.current_ply).and_then(Option::as_ref);
+        let board = self.current_board();
+        let current = self.current_analysis();
         let analysis_text = if board.status() == BoardStatus::Checkmate {
             let winner = match !board.side_to_move() {
                 Color::White => &self.game.white,
@@ -333,6 +419,10 @@ impl ReviewApp {
             format!("Checkmate · {winner} wins")
         } else if board.status() == BoardStatus::Stalemate {
             "Stalemate · draw".into()
+        } else if let Some(error) = &self.live_analysis_error {
+            error.clone()
+        } else if self.active_live_run_id.is_some() {
+            "Analyzing current position…".into()
         } else if let Some(error) = &self.analysis_error {
             error.clone()
         } else if let Some((completed, total)) = self.analysis_progress {
@@ -381,7 +471,7 @@ impl ReviewApp {
                         "Terminal position: no legal moves to suggest.".into()
                     }
                     Some(_) => "Stockfish did not return a candidate line.".into(),
-                    None => "Up to two candidate moves will appear here.".into(),
+                    None => "Up to three candidate moves will appear here.".into(),
                 })
         };
         div()
@@ -406,6 +496,7 @@ impl ReviewApp {
                     .child(analysis_text),
             )
             .child(div().text_xs().text_color(rgb(0xc5d0c7)).child(candidates))
+            .child(self.live_analysis_toggle(cx))
             .child(self.search_limit_controls(cx))
             .child(
                 div()
@@ -428,11 +519,9 @@ impl ReviewApp {
                         .into_any_element()
                     }),
             )
-            .child(
-                div().text_xs().text_color(rgb(0x829087)).child(
-                    "Shows up to two Stockfish lines. Time and depth limits are per position.",
-                ),
-            )
+            .child(div().text_xs().text_color(rgb(0x829087)).child(
+                "Shows up to three Stockfish lines. Time and depth limits are per position.",
+            ))
     }
 
     fn control_button(
@@ -455,16 +544,36 @@ impl ReviewApp {
             .on_click(cx.listener(move |app, _, _, cx| {
                 let next_ply = match action {
                     "first" => 0,
-                    "previous" => app.current_ply.saturating_sub(1),
-                    "next" => (app.current_ply + 1).min(app.game.moves.len()),
+                    "previous" => {
+                        app.step_previous(cx);
+                        return;
+                    }
+                    "next" => {
+                        app.step_next(cx);
+                        return;
+                    }
                     "last" => app.game.moves.len(),
                     _ => app.current_ply,
                 };
-                app.navigate_to(next_ply);
+                app.navigate_to(next_ply, cx);
                 app.selected = None;
                 cx.notify();
             }))
             .child(label)
+    }
+
+    fn live_analysis_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.live_analysis_enabled;
+        self.action_button(
+            if enabled {
+                "Live analysis: On"
+            } else {
+                "Live analysis: Off"
+            },
+            "live-analysis-toggle",
+            cx,
+            move |app, cx| app.toggle_live_analysis(!enabled, cx),
+        )
     }
 
     fn search_limit_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
