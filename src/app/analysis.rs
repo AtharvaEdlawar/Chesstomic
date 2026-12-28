@@ -1,0 +1,255 @@
+use super::{ReviewApp, uci_move};
+use crate::{engine, game::Game};
+use gpui::Context;
+use rfd::FileDialog;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+enum AnalysisUpdate {
+    Progress {
+        run_id: u64,
+        position_index: usize,
+        done: usize,
+        total: usize,
+        analysis: engine::Analysis,
+    },
+    Finished {
+        run_id: u64,
+        result: Result<Option<Vec<engine::Analysis>>, String>,
+    },
+}
+
+impl ReviewApp {
+    pub(super) fn choose_engine(&mut self, cx: &mut Context<Self>) {
+        if self.analysis_progress.is_some() {
+            self.notice = "Wait for whole-game analysis to finish before changing engines.".into();
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        let Some(path) = FileDialog::new()
+            .add_filter("Stockfish executable", &["exe"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.engine_status = format!(
+            "ENGINE: {}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("selected")
+        );
+        self.engine_path = Some(path);
+        self.invalidate_analysis_run();
+        self.eval_transition_from = self.eval_at(self.current_ply);
+        self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
+        self.analysis = vec![None; self.game.positions.len()];
+        self.analysis_progress = None;
+        self.analysis_error = None;
+        self.notice = "Engine selected".into();
+        self.notice_is_error = false;
+        cx.notify();
+    }
+
+    pub(super) fn analyze_game(&mut self, cx: &mut Context<Self>) {
+        if self.active_analysis_run_id.is_some() {
+            return;
+        }
+        let Some(executable) = self.engine_path.clone() else {
+            self.analysis_error = Some("Choose Stockfish first.".into());
+            cx.notify();
+            return;
+        };
+        let positions = analysis_positions(&self.game);
+        let total = positions.len();
+        let run_id = self.next_analysis_run_id;
+        self.next_analysis_run_id = self.next_analysis_run_id.wrapping_add(1);
+        self.active_analysis_run_id = Some(run_id);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.analysis_cancel = Some(Arc::clone(&cancelled));
+        self.eval_transition_from = self.eval_at(self.current_ply);
+        self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
+        self.analysis = vec![None; total];
+        self.analysis_error = None;
+        self.analysis_progress = Some((0, total));
+        let limit = self.search_limit;
+        let (sender, receiver) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let result = engine::analyze_positions(
+                &executable,
+                &positions,
+                limit,
+                cancelled,
+                |position_index, done, total, analysis| {
+                    let _ = sender.send_blocking(AnalysisUpdate::Progress {
+                        run_id,
+                        position_index,
+                        done,
+                        total,
+                        analysis: analysis.clone(),
+                    });
+                },
+            );
+            let _ = sender.send_blocking(AnalysisUpdate::Finished { run_id, result });
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(update) = receiver.recv().await {
+                let finished = matches!(&update, AnalysisUpdate::Finished { .. });
+                let _ = this.update(cx, |app, cx| {
+                    let update_run_id = match &update {
+                        AnalysisUpdate::Progress { run_id, .. }
+                        | AnalysisUpdate::Finished { run_id, .. } => *run_id,
+                    };
+                    if !accepts_analysis_update(app.active_analysis_run_id, update_run_id) {
+                        return;
+                    }
+                    match update {
+                        AnalysisUpdate::Progress {
+                            position_index,
+                            done,
+                            total,
+                            analysis,
+                            ..
+                        } => {
+                            app.analysis_progress = Some((done, total));
+                            let previous_eval = app.eval_at(position_index);
+                            if let Some(slot) = app.analysis.get_mut(position_index) {
+                                *slot = Some(analysis);
+                            }
+                            if position_index == app.current_ply {
+                                app.eval_transition_from = previous_eval;
+                                app.eval_transition_id = app.eval_transition_id.wrapping_add(1);
+                            }
+                        }
+                        AnalysisUpdate::Finished {
+                            result: Ok(Some(results)),
+                            ..
+                        } => {
+                            app.analysis = results.into_iter().map(Some).collect();
+                            app.analysis_progress = None;
+                            app.active_analysis_run_id = None;
+                            app.analysis_cancel = None;
+                        }
+                        AnalysisUpdate::Finished {
+                            result: Ok(None), ..
+                        } => {
+                            app.analysis_progress = None;
+                            app.active_analysis_run_id = None;
+                            app.analysis_cancel = None;
+                        }
+                        AnalysisUpdate::Finished {
+                            result: Err(error), ..
+                        } => {
+                            app.analysis_progress = None;
+                            app.active_analysis_run_id = None;
+                            app.analysis_cancel = None;
+                            app.analysis_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.active_analysis_run_id.is_none() {
+            return;
+        }
+        if let Some(cancelled) = self.analysis_cancel.take() {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        self.active_analysis_run_id = None;
+        self.analysis_progress = None;
+        self.notice = "Analysis cancelled; completed positions are kept.".into();
+        self.notice_is_error = false;
+        cx.notify();
+    }
+
+    pub(super) fn invalidate_analysis_run(&mut self) {
+        if let Some(cancelled) = self.analysis_cancel.take() {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        self.active_analysis_run_id = None;
+        self.analysis_progress = None;
+    }
+
+    pub(super) fn set_search_limit(&mut self, limit: engine::SearchLimit, cx: &mut Context<Self>) {
+        if self.search_limit == limit {
+            return;
+        }
+        let previous_eval = self.eval_at(self.current_ply);
+        self.invalidate_analysis_run();
+        self.search_limit = limit;
+        self.analysis = vec![None; self.game.positions.len()];
+        self.analysis_error = None;
+        self.eval_transition_from = previous_eval;
+        self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
+        self.notice = format!("Search limit set to {}", limit.label());
+        self.notice_is_error = false;
+        cx.notify();
+    }
+
+    pub(super) fn adjust_search_limit(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let limit = match self.search_limit {
+            engine::SearchLimit::MoveTime(ms) => engine::SearchLimit::MoveTime(
+                (ms as i32 + delta as i32 * 100).clamp(100, 5000) as u32,
+            ),
+            engine::SearchLimit::Depth(depth) => {
+                engine::SearchLimit::Depth((depth as i16 + delta as i16).clamp(4, 24) as u8)
+            }
+        };
+        self.set_search_limit(limit, cx);
+    }
+}
+
+fn accepts_analysis_update(active_run_id: Option<u64>, update_run_id: u64) -> bool {
+    active_run_id == Some(update_run_id)
+}
+
+fn analysis_positions(game: &Game) -> Vec<engine::Position> {
+    let starting_fen = game.positions[0].to_string();
+    (0..game.positions.len())
+        .map(|ply| engine::Position {
+            board: game.positions[ply],
+            starting_fen: starting_fen.clone(),
+            moves_uci: game.moves[..ply].iter().map(uci_move).collect(),
+        })
+        .collect()
+}
+
+pub(super) fn find_stockfish() -> Option<PathBuf> {
+    let provided_path = PathBuf::from(
+        r"D:\stockfish-windows-x86-64-avx2\stockfish\stockfish-windows-x86-64-avx2.exe",
+    );
+    if provided_path.is_file() {
+        return Some(provided_path);
+    }
+
+    let path_variable = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_variable)
+        .map(|directory| directory.join("stockfish.exe"))
+        .find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts_analysis_update;
+
+    #[test]
+    fn outdated_analysis_run_results_are_rejected() {
+        assert!(accepts_analysis_update(Some(8), 8));
+        assert!(!accepts_analysis_update(Some(9), 8));
+        assert!(!accepts_analysis_update(None, 8));
+    }
+}
