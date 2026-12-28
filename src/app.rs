@@ -8,8 +8,9 @@ use chess::{BoardStatus, ChessMove, Color, MoveGen, Piece, Square};
 use gpui::{
     Animation, AnimationExt, App, AppContext, Bounds, Context, Image, ImageFormat,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    Pixels, Point, QuitMode, Render, SharedString, StatefulInteractiveElement, Styled, TaskExt,
-    Window, WindowBounds, WindowOptions, div, ease_in_out, img, px, rgb, size,
+    PathBuilder, Pixels, Point, QuitMode, Render, SharedString, StatefulInteractiveElement, Styled,
+    TaskExt, Window, WindowBounds, WindowOptions, canvas, div, ease_in_out, img, point, px, rgb,
+    rgba, size,
 };
 use gpui_platform::application;
 use rfd::FileDialog;
@@ -44,6 +45,9 @@ struct ReviewApp {
     current_ply: usize,
     selected: Option<Square>,
     pending_promotion: Option<(Square, Square)>,
+    arrows: Vec<(Square, Square)>,
+    arrow_start: Option<Square>,
+    arrow_hover: Option<Square>,
     drag_source: Option<Square>,
     drag_start_position: Option<Point<Pixels>>,
     drag_position: Option<Point<Pixels>>,
@@ -108,6 +112,10 @@ impl Render for ReviewApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| app.clear_drag_if_active(cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|app, _, _, cx| app.clear_arrow_drag_if_active(cx)),
             )
             .child(self.header(cx))
             .child(
@@ -391,6 +399,17 @@ impl ReviewApp {
                         MouseButton::Left,
                         cx.listener(move |app, _, _, cx| app.finish_drag(square_id, cx)),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, _, _, cx| app.begin_arrow_drag(square_id, cx)),
+                    )
+                    .on_mouse_move(
+                        cx.listener(move |app, _, _, cx| app.update_arrow_hover(square_id, cx)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |app, _, _, cx| app.finish_arrow_drag(square_id, cx)),
+                    )
                     .on_click(cx.listener(move |app, _, _, cx| app.click_square(square_id, cx)))
                     .child(cell);
                 let square = if selected_destination == Some(square_id) {
@@ -429,7 +448,38 @@ impl ReviewApp {
             }
             board = board.child(rank_row);
         }
-        board.child(self.promotion_picker(cx, board_size, piece_size))
+        board
+            .child(self.arrow_overlay())
+            .child(self.promotion_picker(cx, board_size, piece_size))
+    }
+
+    fn arrow_overlay(&self) -> impl IntoElement {
+        let preview = match (self.arrow_start, self.arrow_hover) {
+            (Some(from), Some(to)) if is_valid_arrow(from, to) => Some((from, to)),
+            _ => None,
+        };
+        if self.arrows.is_empty() && preview.is_none() {
+            return div().into_any_element();
+        }
+        let committed = self.arrows.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for &(from, to) in &committed {
+                    paint_arrow(window, bounds, from, to, rgba(0xf5a623cc));
+                }
+                if let Some((from, to)) = preview {
+                    if !committed.contains(&(from, to)) {
+                        paint_arrow(window, bounds, from, to, rgba(0xf5a62388));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
     }
 
     fn drag_overlay(&self, piece_size: f32) -> impl IntoElement {
@@ -668,6 +718,9 @@ impl ReviewApp {
 
     fn navigate_to(&mut self, ply: usize) {
         self.pending_promotion = None;
+        self.arrows.clear();
+        self.arrow_start = None;
+        self.arrow_hover = None;
         let next_ply = ply.min(self.game.moves.len());
         if next_ply == self.current_ply {
             return;
@@ -970,9 +1023,18 @@ impl ReviewApp {
         self.drag_source = None;
         self.drag_start_position = None;
         self.drag_position = None;
+        let cleared_arrows = !self.arrows.is_empty()
+            || self.arrow_start.is_some()
+            || self.arrow_hover.is_some();
+        self.arrows.clear();
+        self.arrow_start = None;
+        self.arrow_hover = None;
         if self.analysis_progress.is_some()
             || self.game.positions[self.current_ply].status() != BoardStatus::Ongoing
         {
+            if cleared_arrows {
+                cx.notify();
+            }
             return;
         }
         let board = self.game.positions[self.current_ply];
@@ -980,6 +1042,45 @@ impl ReviewApp {
             self.drag_source = Some(square);
             self.drag_start_position = Some(position);
             self.selected = Some(square);
+            cx.notify();
+        } else if cleared_arrows {
+            cx.notify();
+        }
+    }
+
+    fn begin_arrow_drag(&mut self, square: Square, cx: &mut Context<Self>) {
+        self.arrow_start = Some(square);
+        self.arrow_hover = Some(square);
+        cx.notify();
+    }
+
+    fn update_arrow_hover(&mut self, square: Square, cx: &mut Context<Self>) {
+        if self.arrow_start.is_none() || self.arrow_hover == Some(square) {
+            return;
+        }
+        self.arrow_hover = Some(square);
+        cx.notify();
+    }
+
+    fn finish_arrow_drag(&mut self, destination: Square, cx: &mut Context<Self>) {
+        let Some(source) = self.arrow_start.take() else {
+            return;
+        };
+        self.arrow_hover = None;
+        if is_valid_arrow(source, destination) {
+            let arrow = (source, destination);
+            if let Some(index) = self.arrows.iter().position(|&existing| existing == arrow) {
+                self.arrows.remove(index);
+            } else {
+                self.arrows.push(arrow);
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_arrow_drag_if_active(&mut self, cx: &mut Context<Self>) {
+        if self.arrow_start.take().is_some() {
+            self.arrow_hover = None;
             cx.notify();
         }
     }
@@ -1225,6 +1326,9 @@ impl ReviewApp {
         match Game::parse_pgn(text) {
             Ok(game) => {
                 self.pending_promotion = None;
+                self.arrows.clear();
+                self.arrow_start = None;
+                self.arrow_hover = None;
                 let previous_eval = self.eval_at(self.current_ply);
                 self.current_ply = 0;
                 self.selected = None;
@@ -1625,6 +1729,9 @@ pub fn run() {
                         current_ply: 0,
                         selected: None,
                         pending_promotion: None,
+                        arrows: Vec::new(),
+                        arrow_start: None,
+                        arrow_hover: None,
                         drag_source: None,
                         drag_start_position: None,
                         drag_position: None,
@@ -1651,6 +1758,116 @@ pub fn run() {
         });
 }
 
+fn is_valid_arrow(from: Square, to: Square) -> bool {
+    if from == to {
+        return false;
+    }
+    let df = from.get_file().to_index().abs_diff(to.get_file().to_index());
+    let dr = from.get_rank().to_index().abs_diff(to.get_rank().to_index());
+    df == 0 || dr == 0 || df == dr || (df == 1 && dr == 2) || (df == 2 && dr == 1)
+}
+
+fn paint_arrow(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    from: Square,
+    to: Square,
+    color: gpui::Rgba,
+) {
+    let square_size = bounds.size.width.as_f32().min(bounds.size.height.as_f32()) / 8.0;
+    let origin_x = bounds.origin.x.as_f32();
+    let origin_y = bounds.origin.y.as_f32();
+    let center = |sq: Square| {
+        let col = sq.get_file().to_index() as f32;
+        let row = (7 - sq.get_rank().to_index()) as f32;
+        (
+            origin_x + (col + 0.5) * square_size,
+            origin_y + (row + 0.5) * square_size,
+        )
+    };
+    let (sx, sy) = center(from);
+    let (ex, ey) = center(to);
+    let dx = ex - sx;
+    let dy = ey - sy;
+
+    let half_shaft = square_size * 0.115;
+    let half_head = square_size * 0.27;
+    let head_len = square_size * 0.38;
+    let start_offset = square_size * 0.24;
+    let tip_pullback = square_size * 0.04;
+
+    let df = from.get_file().to_index().abs_diff(to.get_file().to_index());
+    let dr = from.get_rank().to_index().abs_diff(to.get_rank().to_index());
+    let is_knight = (df == 1 && dr == 2) || (df == 2 && dr == 1);
+
+    let pt = |x: f32, y: f32| point(px(x), px(y));
+    let mut builder = PathBuilder::fill();
+
+    if is_knight {
+        let (u1x, u1y, u2x, u2y, bx, by) = if df == 2 {
+            (dx.signum(), 0.0, 0.0, dy.signum(), ex, sy)
+        } else {
+            (0.0, dy.signum(), dx.signum(), 0.0, sx, ey)
+        };
+        let p0x = sx + u1x * start_offset;
+        let p0y = sy + u1y * start_offset;
+        let tip_x = ex - u2x * tip_pullback;
+        let tip_y = ey - u2y * tip_pullback;
+        let hbx = tip_x - u2x * head_len;
+        let hby = tip_y - u2y * head_len;
+
+        let vertices = [
+            pt(p0x - u2x * half_shaft, p0y - u2y * half_shaft),
+            pt(
+                bx + u1x * half_shaft - u2x * half_shaft,
+                by + u1y * half_shaft - u2y * half_shaft,
+            ),
+            pt(hbx + u1x * half_shaft, hby + u1y * half_shaft),
+            pt(hbx + u1x * half_head, hby + u1y * half_head),
+            pt(tip_x, tip_y),
+            pt(hbx - u1x * half_head, hby - u1y * half_head),
+            pt(hbx - u1x * half_shaft, hby - u1y * half_shaft),
+            pt(
+                bx - u1x * half_shaft + u2x * half_shaft,
+                by - u1y * half_shaft + u2y * half_shaft,
+            ),
+            pt(p0x + u2x * half_shaft, p0y + u2y * half_shaft),
+        ];
+        builder.add_polygon(&vertices, true);
+    } else {
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < f32::EPSILON {
+            return;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let px_n = -uy;
+        let py_n = ux;
+
+        let p0x = sx + ux * start_offset;
+        let p0y = sy + uy * start_offset;
+        let tip_x = ex - ux * tip_pullback;
+        let tip_y = ey - uy * tip_pullback;
+        let hbx = tip_x - ux * head_len;
+        let hby = tip_y - uy * head_len;
+
+        let vertices = [
+            pt(p0x + px_n * half_shaft, p0y + py_n * half_shaft),
+            pt(hbx + px_n * half_shaft, hby + py_n * half_shaft),
+            pt(hbx + px_n * half_head, hby + py_n * half_head),
+            pt(tip_x, tip_y),
+            pt(hbx - px_n * half_head, hby - py_n * half_head),
+            pt(hbx - px_n * half_shaft, hby - py_n * half_shaft),
+            pt(p0x - px_n * half_shaft, p0y - py_n * half_shaft),
+        ];
+        builder.add_polygon(&vertices, true);
+    }
+
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
 fn move_label_icon(label: MoveLabel, size: f32) -> impl IntoElement {
     img(SharedString::from(format!(
         "move-icons/{}.svg",
@@ -1661,7 +1878,7 @@ fn move_label_icon(label: MoveLabel, size: f32) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts_analysis_update, move_sound};
+    use super::{accepts_analysis_update, is_valid_arrow, move_sound};
     use crate::audio::SoundEvent;
     use chess::{Board, ChessMove, MoveGen, Piece, Square};
     use std::str::FromStr;
@@ -1678,6 +1895,24 @@ mod tests {
             })
             .expect("test move is legal");
         (board.make_move_new(mv), mv)
+    }
+
+    #[test]
+    fn valid_arrows_allow_straight_diagonal_and_knight_moves() {
+        assert!(!is_valid_arrow(Square::E2, Square::E2));
+        // Straight (rank and file)
+        assert!(is_valid_arrow(Square::E2, Square::E4));
+        assert!(is_valid_arrow(Square::A1, Square::H1));
+        // Diagonal
+        assert!(is_valid_arrow(Square::C1, Square::H6));
+        assert!(is_valid_arrow(Square::D5, Square::B3));
+        // Knight moves (both 2x1 and 1x2)
+        assert!(is_valid_arrow(Square::G1, Square::F3));
+        assert!(is_valid_arrow(Square::D4, Square::F5));
+        assert!(is_valid_arrow(Square::D4, Square::B3));
+        // Invalid shapes
+        assert!(!is_valid_arrow(Square::A1, Square::B4));
+        assert!(!is_valid_arrow(Square::D4, Square::F7));
     }
 
     #[test]
