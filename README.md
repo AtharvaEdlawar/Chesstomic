@@ -1,4 +1,4 @@
-# Chesstomic ♟️
+# ChessTomic ♟️
 
 A native chess game review app built with Rust and GPUI. Game files and engine analysis stay local.
 
@@ -40,4 +40,4 @@ pieces/
 
 ---
 
-*Chesstomic is still under development. Even Stockfish can't analyse how long it'll take to finish.*
+*ChessTomic is still under development. Even Stockfish can't analyse how long it'll take to finish.*

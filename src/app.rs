@@ -199,7 +199,7 @@ impl ReviewApp {
                         div()
                             .text_xl()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("RUSTCHESS"),
+                            .child("ChessTomic"),
                     )
                     .child(
                         div()
@@ -333,9 +333,8 @@ impl ReviewApp {
         let position = self.game.positions[self.current_ply];
         let (display_labels, _, _) = self.move_review_data();
         let selected_move_index = self.current_ply.checked_sub(1);
-        let selected_destination = selected_move_index
-            .and_then(|index| self.game.moves.get(index))
-            .map(ChessMove::get_dest);
+        let last_move = selected_move_index.and_then(|index| self.game.moves.get(index));
+        let selected_destination = last_move.map(ChessMove::get_dest);
         let selected_label =
             selected_move_index.and_then(|index| display_labels.get(index).copied().flatten());
         let checkmated_king = (position.status() == BoardStatus::Checkmate)
@@ -354,8 +353,11 @@ impl ReviewApp {
             let mut rank_row = div().flex().flex_1();
             for col in 0..8 {
                 let square_id = game::square_at(row, col);
-                let light = (row + col) % 2 == 1;
+                let light = (row + col) % 2 == 0;
+                let base_color = if light { 0xc4cdbb } else { 0x64806a };
                 let square_selected = self.selected == Some(square_id);
+                let is_last_move = last_move
+                    .is_some_and(|mv| mv.get_source() == square_id || mv.get_dest() == square_id);
                 let reviewed_label = if selected_destination == Some(square_id) {
                     selected_label
                 } else {
@@ -365,10 +367,10 @@ impl ReviewApp {
                     move_label_square_color(label)
                 } else if square_selected {
                     0xc9aa58
-                } else if light {
-                    0xc4cdbb
+                } else if is_last_move {
+                    blend_rgb(base_color, 0xc9aa58, 0.38)
                 } else {
-                    0x64806a
+                    base_color
                 };
                 let cell = match (position.piece_on(square_id), position.color_on(square_id)) {
                     _ if self.drag_source == Some(square_id) && self.drag_position.is_some() => {
@@ -1721,6 +1723,10 @@ pub fn run() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("ChessTomic".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 move |_, cx| {

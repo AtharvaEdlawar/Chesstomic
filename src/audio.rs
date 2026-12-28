@@ -20,7 +20,7 @@ pub fn play(event: SoundEvent) {
     let player = PLAYER.get_or_init(|| {
         let (sender, receiver) = mpsc::channel::<&'static [u8]>();
         thread::Builder::new()
-            .name("rustchess-audio".into())
+            .name("chesstomic-audio".into())
             .spawn(move || {
                 let (_stream, stream_handle) = match OutputStream::try_default() {
                     Ok(output) => output,
@@ -33,7 +33,7 @@ pub fn play(event: SoundEvent) {
                     let source = match Decoder::new(Cursor::new(bytes)) {
                         Ok(source) => source,
                         Err(error) => {
-                            eprintln!("Could not decode a RustChess sound: {error}");
+                            eprintln!("Could not decode a ChessTomic sound: {error}");
                             continue;
                         }
                     };
@@ -42,12 +42,12 @@ pub fn play(event: SoundEvent) {
                             sink.append(source);
                             sink.detach();
                         }
-                        Err(error) => eprintln!("Could not play a RustChess sound: {error}"),
+                        Err(error) => eprintln!("Could not play a ChessTomic sound: {error}"),
                     }
                 }
             })
             .map(|_| sender)
-            .map_err(|error| eprintln!("Could not start RustChess audio: {error}"))
+            .map_err(|error| eprintln!("Could not start ChessTomic audio: {error}"))
             .ok()
     });
     let Some(player) = player else {
