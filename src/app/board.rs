@@ -1,4 +1,4 @@
-use super::{ReviewApp, blend_rgb, move_label_icon, move_label_square_color, move_sound};
+use super::{ReviewApp, blend_rgb, move_label_icon, move_label_square_color, move_sound, theme};
 use crate::{audio, game};
 use chess::{BoardStatus, ChessMove, Color, MoveGen, Piece, Square};
 use gpui::{
@@ -30,13 +30,17 @@ impl ReviewApp {
             .rounded_md()
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(0x465249));
+            .border_color(rgb(theme::BOARD_BORDER));
         for row in 0..8 {
             let mut rank_row = div().flex().flex_1();
             for col in 0..8 {
                 let square_id = game::square_at(row, col);
                 let light = (row + col) % 2 == 0;
-                let base_color = if light { 0xc4cdbb } else { 0x64806a };
+                let base_color = if light {
+                    theme::BOARD_LIGHT
+                } else {
+                    theme::BOARD_DARK
+                };
                 let square_selected = self.selected == Some(square_id);
                 let is_last_move = last_move
                     .is_some_and(|mv| mv.get_source() == square_id || mv.get_dest() == square_id);
@@ -48,9 +52,9 @@ impl ReviewApp {
                 let square_color = if let Some(label) = reviewed_label {
                     move_label_square_color(label)
                 } else if square_selected {
-                    0xc9aa58
+                    theme::BOARD_HIGHLIGHT
                 } else if is_last_move {
-                    blend_rgb(base_color, 0xc9aa58, 0.38)
+                    blend_rgb(base_color, theme::BOARD_HIGHLIGHT, 0.42)
                 } else {
                     base_color
                 };
@@ -121,7 +125,11 @@ impl ReviewApp {
                             Animation::new(Duration::from_millis(900)).repeat(),
                             move |element, phase| {
                                 let pulse = (phase * std::f32::consts::TAU).sin().abs();
-                                element.bg(rgb(blend_rgb(0x64806a, 0xb84e4a, pulse)))
+                                element.bg(rgb(blend_rgb(
+                                    theme::BOARD_DARK,
+                                    theme::CHECKMATE_PULSE,
+                                    pulse,
+                                )))
                             },
                         )
                         .into_any_element()
@@ -333,11 +341,11 @@ impl ReviewApp {
             .w(px(square_size))
             .flex()
             .flex_col()
-            .bg(rgb(0xf2ead8))
+            .bg(rgb(theme::CARD_BG))
             .rounded_md()
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(0x465249))
+            .border_color(rgb(theme::BOARD_BORDER))
             .shadow_lg()
             .occlude();
         column = if at_top {
@@ -352,11 +360,11 @@ impl ReviewApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0xe3e6df))
-            .text_color(rgb(0x28332c))
+            .bg(rgb(theme::SURFACE_MUTED))
+            .text_color(rgb(theme::TEXT_PRIMARY))
             .text_sm()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0xd0d5cc)))
+            .hover(|style| style.bg(rgb(theme::SURFACE_HOVER)))
             .on_click(cx.listener(|app, _, _, cx| app.cancel_promotion(cx)))
             .child("×");
 
@@ -371,7 +379,7 @@ impl ReviewApp {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xc4cdbb)))
+                    .hover(|style| style.bg(rgb(theme::SAGE_SOFT)))
                     .on_click(cx.listener(move |app, _, _, cx| app.choose_promotion(piece, cx)))
                     .child(piece_token(piece, side, piece_size)),
             );

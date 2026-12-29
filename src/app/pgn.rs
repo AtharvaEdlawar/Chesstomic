@@ -64,6 +64,7 @@ impl ReviewApp {
                 self.pgn_loaded = true;
                 self.invalidate_analysis_run();
                 self.analysis = vec![None; self.game.positions.len()];
+                self.has_game_analysis = false;
                 self.eval_transition_from = previous_eval;
                 self.eval_transition_label = "--".into();
                 self.eval_transition_id = self.eval_transition_id.wrapping_add(1);

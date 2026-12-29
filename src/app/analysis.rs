@@ -54,6 +54,7 @@ impl ReviewApp {
         self.eval_transition_label = previous_eval_label;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
         self.analysis = vec![None; self.game.positions.len()];
+        self.has_game_analysis = false;
         self.analysis_progress = None;
         self.analysis_error = None;
         self.notice = "Engine selected".into();
@@ -84,6 +85,7 @@ impl ReviewApp {
         self.eval_transition_label = previous_eval_label;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
         self.analysis = vec![None; total];
+        self.has_game_analysis = false;
         self.analysis_error = None;
         self.analysis_progress = Some((0, total));
         let limit = self.search_limit;
@@ -126,6 +128,7 @@ impl ReviewApp {
                             ..
                         } => {
                             app.analysis_progress = Some((done, total));
+                            app.has_game_analysis = true;
                             let previous_eval = app.eval_at(position_index);
                             if let Some(slot) = app.analysis.get_mut(position_index) {
                                 *slot = Some(analysis);
@@ -140,6 +143,7 @@ impl ReviewApp {
                             ..
                         } => {
                             app.analysis = results.into_iter().map(Some).collect();
+                            app.has_game_analysis = true;
                             app.analysis_progress = None;
                             app.active_analysis_run_id = None;
                             app.analysis_cancel = None;
@@ -316,6 +320,7 @@ impl ReviewApp {
         self.invalidate_analysis_run();
         self.search_limit = limit;
         self.analysis = vec![None; self.game.positions.len()];
+        self.has_game_analysis = false;
         self.variations.clear_analysis();
         self.eval_transition_from = previous_eval;
         self.eval_transition_label = previous_eval_label;

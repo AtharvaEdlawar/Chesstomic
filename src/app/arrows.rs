@@ -11,9 +11,13 @@ impl ReviewApp {
             _ => None,
         };
         let best_move = self
-            .current_analysis()
-            .and_then(|analysis| analysis.candidates.first())
-            .and_then(|candidate| parse_uci_move(&candidate.best_move));
+            .shows_analysis()
+            .then(|| {
+                self.current_analysis()
+                    .and_then(|analysis| analysis.candidates.first())
+                    .and_then(|candidate| parse_uci_move(&candidate.best_move))
+            })
+            .flatten();
         if self.arrows.is_empty() && preview.is_none() && best_move.is_none() {
             return div().into_any_element();
         }

@@ -3,6 +3,7 @@ mod arrows;
 mod board;
 mod panels;
 mod pgn;
+mod theme;
 
 use crate::{
     audio::SoundEvent,
@@ -47,6 +48,7 @@ struct ReviewApp {
     next_analysis_run_id: u64,
     active_analysis_run_id: Option<u64>,
     analysis_cancel: Option<Arc<AtomicBool>>,
+    has_game_analysis: bool,
     live_analysis_enabled: bool,
     live_analysis_cancel: Option<Arc<AtomicBool>>,
     active_live_run_id: Option<u64>,
@@ -63,11 +65,17 @@ impl Render for ReviewApp {
         let viewport = window.viewport_size();
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
-        let right_panel_width = (viewport_width * 0.28).clamp(240.0, 360.0);
-        let board_size = responsive_board_size(viewport_width, viewport_height, right_panel_width);
+        let sidebar_width = (viewport_width * 0.16).clamp(176.0, 224.0);
+        let right_panel_width = (viewport_width * 0.27).clamp(240.0, 350.0);
+        let board_size = responsive_board_size(
+            viewport_width,
+            viewport_height,
+            sidebar_width,
+            right_panel_width,
+        );
         let piece_size = board_size / 8.0 * 0.93;
-        let move_list_max_height = (viewport_height * 0.42).clamp(180.0, 430.0);
-        let right_panel_max_height = (viewport_height - 168.0).max(260.0);
+        let move_list_max_height = (viewport_height * 0.44).clamp(180.0, 440.0);
+        let right_panel_max_height = (viewport_height - 48.0).max(260.0);
         let material = self.current_material_state();
         let move_label = if let Some(id) = self.active_variation {
             self.variations
@@ -99,9 +107,7 @@ impl Render for ReviewApp {
             .items_center()
             .justify_center()
             .gap_3();
-        let show_eval_bar =
-            self.live_analysis_enabled || self.analysis.iter().any(Option::is_some);
-        if show_eval_bar {
+        if self.shows_analysis() {
             board_area = board_area.child(self.eval_bar(board_size));
         }
         board_area = board_area.child(
@@ -119,9 +125,8 @@ impl Render for ReviewApp {
             .size_full()
             .relative()
             .flex()
-            .flex_col()
-            .bg(rgb(0x101411))
-            .text_color(rgb(0xe7eee8))
+            .bg(rgb(theme::CANVAS_BG))
+            .text_color(rgb(theme::TEXT_PRIMARY))
             .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
                 app.update_drag_position(event.position, cx)
             }))
@@ -133,10 +138,11 @@ impl Render for ReviewApp {
                 MouseButton::Right,
                 cx.listener(|app, _, _, cx| app.clear_arrow_drag_if_active(cx)),
             )
-            .child(self.header(cx))
+            .child(self.sidebar(sidebar_width, pgn_label, cx))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .min_h(px(0.0))
                     .flex()
                     .gap_6()
@@ -153,22 +159,6 @@ impl Render for ReviewApp {
                             .gap_4()
                             .child(self.moves_panel(move_label, move_list_max_height, cx))
                             .child(self.engine_panel(cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(40.0))
-                    .px(px(28.0))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .border_t_1()
-                    .border_color(rgb(0x29342c))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x9ba69e))
-                            .child(pgn_label.unwrap_or_default()),
                     ),
             )
             .child(self.drag_overlay(piece_size))
@@ -191,6 +181,10 @@ impl ReviewApp {
                 .map(|node| node.board)
                 .unwrap_or(self.game.positions[self.current_ply]),
         }
+    }
+
+    pub(super) fn shows_analysis(&self) -> bool {
+        self.live_analysis_enabled || self.has_game_analysis
     }
 
     pub(super) fn current_analysis(&self) -> Option<&engine::Analysis> {
@@ -494,10 +488,10 @@ impl ReviewApp {
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(rgb(0x9fc9a9))
-            .hover(|style| style.bg(rgb(0xb1d8bb)))
+            .bg(rgb(theme::ACCENT))
+            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
             .cursor_pointer()
-            .text_color(rgb(0x142017))
+            .text_color(rgb(theme::ACCENT_TEXT))
             .text_sm()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .on_click(cx.listener(move |app, _, _, cx| action(app, cx)))
@@ -539,9 +533,14 @@ fn move_sound(before: chess::Board, mv: ChessMove, after: chess::Board) -> Sound
     SoundEvent::Move
 }
 
-fn responsive_board_size(viewport_width: f32, viewport_height: f32, panel_width: f32) -> f32 {
-    let available_width = (viewport_width - panel_width - 140.0).max(MIN_BOARD_SIZE);
-    let available_height = (viewport_height - 240.0).max(MIN_BOARD_SIZE);
+fn responsive_board_size(
+    viewport_width: f32,
+    viewport_height: f32,
+    sidebar_width: f32,
+    panel_width: f32,
+) -> f32 {
+    let available_width = (viewport_width - sidebar_width - panel_width - 140.0).max(MIN_BOARD_SIZE);
+    let available_height = (viewport_height - 140.0).max(MIN_BOARD_SIZE);
     available_width.min(available_height).min(MAX_BOARD_SIZE)
 }
 
@@ -630,6 +629,7 @@ pub fn run() {
                         next_analysis_run_id: 1,
                         active_analysis_run_id: None,
                         analysis_cancel: None,
+                        has_game_analysis: false,
                         live_analysis_enabled: false,
                         live_analysis_cancel: None,
                         active_live_run_id: None,
