@@ -1,5 +1,5 @@
-use super::{ReviewApp, move_label_icon};
-use crate::{engine, move_labels::MoveLabel};
+use super::{ReviewApp, board::piece_token, move_label_icon};
+use crate::{engine, game, move_labels::MoveLabel};
 use chess::{BoardStatus, Color};
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement,
@@ -57,13 +57,87 @@ impl ReviewApp {
             )
     }
 
-    pub(super) fn player_bar(&self, name: &str, board_size: f32) -> impl IntoElement {
-        div()
-            .w(px(board_size))
+    pub(super) fn player_bar(
+        &self,
+        name: &str,
+        side: Color,
+        material: &game::MaterialState,
+        board_size: f32,
+    ) -> impl IntoElement {
+        let captured_color = !side;
+        let captured_counts = material.captured_by(side);
+        let advantage = material.advantage_for(side);
+        let has_captures = captured_counts.iter().any(|&count| count > 0);
+        let icon_size = (board_size / 26.0).clamp(16.0, 22.0);
+        let overlap_step = icon_size * 0.48;
+
+        let mut captures_row = div()
             .flex()
             .items_center()
+            .gap(px(5.0))
+            .min_w(px(0.0))
+            .overflow_hidden();
+
+        if has_captures {
+            captures_row = captures_row
+                .px(px(5.0))
+                .h(px(icon_size + 4.0))
+                .rounded_sm()
+                .bg(rgb(0x889689));
+            for (index, &piece) in game::CAPTURED_PIECE_ORDER.iter().enumerate() {
+                let count = captured_counts[index];
+                if count == 0 {
+                    continue;
+                }
+                let group_width = icon_size + (count - 1) as f32 * overlap_step;
+                let mut group = div()
+                    .relative()
+                    .flex_shrink_0()
+                    .w(px(group_width))
+                    .h(px(icon_size));
+                for offset in 0..count {
+                    group = group.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(offset as f32 * overlap_step))
+                            .child(piece_token(piece, captured_color, icon_size)),
+                    );
+                }
+                captures_row = captures_row.child(group);
+            }
+        }
+
+        let mut bar = div()
+            .w(px(board_size))
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .gap_2()
             .px_3()
-            .child(div().text_sm().child(name.to_string()))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px((board_size * 0.42).clamp(64.0, 190.0)))
+                    .truncate()
+                    .text_sm()
+                    .child(name.to_string()),
+            )
+            .child(captures_row);
+
+        if advantage > 0 {
+            bar = bar.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x9fc9a9))
+                    .child(format!("+{advantage}")),
+            );
+        }
+
+        bar
     }
 
     pub(super) fn eval_bar(&self, eval_bar_height: f32) -> impl IntoElement {

@@ -404,7 +404,7 @@ impl ReviewApp {
     }
 }
 
-fn piece_token(piece: Piece, side: Color, piece_size: f32) -> impl IntoElement {
+pub(super) fn piece_token(piece: Piece, side: Color, piece_size: f32) -> impl IntoElement {
     let image: &[u8] = match (side, piece) {
         (Color::White, Piece::King) => include_bytes!("../../assets/pieces/wK.svg"),
         (Color::White, Piece::Queen) => include_bytes!("../../assets/pieces/wQ.svg"),

@@ -275,6 +275,121 @@ fn parse_piece(ch: char) -> Result<Piece, String> {
     }
 }
 
+pub const CAPTURED_PIECE_ORDER: [Piece; 5] = [
+    Piece::Pawn,
+    Piece::Knight,
+    Piece::Bishop,
+    Piece::Rook,
+    Piece::Queen,
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaterialState {
+    /// Opponent pieces captured by White, ordered by `CAPTURED_PIECE_ORDER`.
+    pub captured_by_white: [u8; 5],
+    /// Opponent pieces captured by Black, ordered by `CAPTURED_PIECE_ORDER`.
+    pub captured_by_black: [u8; 5],
+    /// White material minus Black material using P=1, N=3, B=3, R=5, Q=9.
+    pub material_diff: i32,
+}
+
+impl MaterialState {
+    pub fn captured_by(&self, side: Color) -> &[u8; 5] {
+        match side {
+            Color::White => &self.captured_by_white,
+            Color::Black => &self.captured_by_black,
+        }
+    }
+
+    /// Positive material advantage for `side`, or `0` if tied or behind.
+    pub fn advantage_for(&self, side: Color) -> i32 {
+        match side {
+            Color::White => self.material_diff.max(0),
+            Color::Black => (-self.material_diff).max(0),
+        }
+    }
+
+    pub fn from_history(start: Board, moves: &[ChessMove]) -> Self {
+        let mut board = start;
+        let mut promoted = [false; 64];
+        let mut captured_by_white = [0u8; 5];
+        let mut captured_by_black = [0u8; 5];
+
+        for &mv in moves {
+            let src = mv.get_source();
+            let dst = mv.get_dest();
+            let mover = board.side_to_move();
+            let moving_piece = board.piece_on(src);
+            let target_piece = board.piece_on(dst);
+
+            let captured_piece = if let Some(piece) = target_piece {
+                if promoted[dst.to_index()] {
+                    Some(Piece::Pawn)
+                } else {
+                    Some(piece)
+                }
+            } else if moving_piece == Some(Piece::Pawn) && src.get_file() != dst.get_file() {
+                // En passant capture: destination square is empty before the move.
+                Some(Piece::Pawn)
+            } else {
+                None
+            };
+
+            if let Some(piece) = captured_piece {
+                if let Some(index) = piece_order_index(piece) {
+                    match mover {
+                        Color::White => captured_by_white[index] += 1,
+                        Color::Black => captured_by_black[index] += 1,
+                    }
+                }
+            }
+
+            let was_promoted = promoted[src.to_index()];
+            promoted[src.to_index()] = false;
+            promoted[dst.to_index()] = mv.get_promotion().is_some() || was_promoted;
+
+            board = board.make_move_new(mv);
+        }
+
+        let material_diff =
+            board_material(&board, Color::White) - board_material(&board, Color::Black);
+        Self {
+            captured_by_white,
+            captured_by_black,
+            material_diff,
+        }
+    }
+}
+
+fn piece_order_index(piece: Piece) -> Option<usize> {
+    match piece {
+        Piece::Pawn => Some(0),
+        Piece::Knight => Some(1),
+        Piece::Bishop => Some(2),
+        Piece::Rook => Some(3),
+        Piece::Queen => Some(4),
+        Piece::King => None,
+    }
+}
+
+pub fn piece_value(piece: Piece) -> i32 {
+    match piece {
+        Piece::Pawn => 1,
+        Piece::Knight | Piece::Bishop => 3,
+        Piece::Rook => 5,
+        Piece::Queen => 9,
+        Piece::King => 0,
+    }
+}
+
+fn board_material(board: &Board, side: Color) -> i32 {
+    let side_bb = board.color_combined(side);
+    CAPTURED_PIECE_ORDER
+        .iter()
+        .map(|&piece| (board.pieces(piece) & side_bb).popcnt() as i32 * piece_value(piece))
+        .sum()
+}
+
 pub fn square_at(row: usize, col: usize) -> Square {
     Square::make_square(Rank::from_index(7 - row), File::from_index(col))
 }
@@ -329,5 +444,117 @@ mod tests {
     fn decisive_result_without_mate_is_treated_as_resignation() {
         let game = Game::parse_pgn("1. e4 1-0").unwrap();
         assert!(game.ended_by_resignation);
+    }
+
+    #[test]
+    fn captures_and_material_track_normal_captures_and_history_slices() {
+        use super::MaterialState;
+        use chess::Color;
+
+        let game = Game::parse_pgn("1. e4 d5 2. exd5 Qxd5 3. Nc3 Qa5 4. d4 c6").unwrap();
+        let start = game.positions[0];
+
+        // Start position: nothing captured, equal material.
+        let m0 = MaterialState::from_history(start, &game.moves[..0]);
+        assert_eq!(m0.captured_by_white, [0, 0, 0, 0, 0]);
+        assert_eq!(m0.captured_by_black, [0, 0, 0, 0, 0]);
+        assert_eq!(m0.advantage_for(Color::White), 0);
+        assert_eq!(m0.advantage_for(Color::Black), 0);
+
+        // After 2. exd5 (ply 3): White has captured a Black pawn, +1.
+        let m3 = MaterialState::from_history(start, &game.moves[..3]);
+        assert_eq!(m3.captured_by_white, [1, 0, 0, 0, 0]);
+        assert_eq!(m3.captured_by_black, [0, 0, 0, 0, 0]);
+        assert_eq!(m3.advantage_for(Color::White), 1);
+        assert_eq!(m3.advantage_for(Color::Black), 0);
+
+        // After 2... Qxd5 (ply 4): each side captured one pawn, material equal.
+        let m4 = MaterialState::from_history(start, &game.moves[..4]);
+        assert_eq!(m4.captured_by_white, [1, 0, 0, 0, 0]);
+        assert_eq!(m4.captured_by_black, [1, 0, 0, 0, 0]);
+        assert_eq!(m4.advantage_for(Color::White), 0);
+        assert_eq!(m4.advantage_for(Color::Black), 0);
+    }
+
+    #[test]
+    fn captures_handle_en_passant_for_white_and_black() {
+        use super::MaterialState;
+        use chess::Color;
+
+        let white_ep = Game::parse_pgn("1. e4 a6 2. e5 d5 3. exd6").unwrap();
+        let state = MaterialState::from_history(white_ep.positions[0], &white_ep.moves);
+        assert_eq!(state.captured_by_white, [1, 0, 0, 0, 0]);
+        assert_eq!(state.captured_by_black, [0, 0, 0, 0, 0]);
+        assert_eq!(state.advantage_for(Color::White), 1);
+        assert_eq!(state.advantage_for(Color::Black), 0);
+
+        let black_ep = Game::parse_pgn("1. a3 e5 2. h3 e4 3. d4 exd3").unwrap();
+        let state = MaterialState::from_history(black_ep.positions[0], &black_ep.moves);
+        assert_eq!(state.captured_by_white, [0, 0, 0, 0, 0]);
+        assert_eq!(state.captured_by_black, [1, 0, 0, 0, 0]);
+        assert_eq!(state.advantage_for(Color::White), 0);
+        assert_eq!(state.advantage_for(Color::Black), 1);
+    }
+
+    #[test]
+    fn promotion_updates_material_and_captured_promoted_piece_shows_as_pawn() {
+        use super::MaterialState;
+        use chess::Color;
+
+        let pgn = r#"
+            [FEN "r6k/4P3/8/8/8/8/8/4K3 w - - 0 1"]
+            1. e8=Q+ Rxe8+
+        "#;
+        let game = Game::parse_pgn(pgn).expect("valid promotion PGN");
+        let start = game.positions[0];
+
+        // After 1. e8=Q+: no capture yet, White gained +8 (pawn -> queen) vs Black's rook => +4.
+        let after_promo = MaterialState::from_history(start, &game.moves[..1]);
+        assert_eq!(after_promo.captured_by_white, [0, 0, 0, 0, 0]);
+        assert_eq!(after_promo.captured_by_black, [0, 0, 0, 0, 0]);
+        assert_eq!(after_promo.advantage_for(Color::White), 4);
+        assert_eq!(after_promo.advantage_for(Color::Black), 0);
+
+        // After 1... Rxe8+: promoted queen shows as a captured pawn, Black leads by rook (5).
+        let after_capture = MaterialState::from_history(start, &game.moves[..2]);
+        assert_eq!(after_capture.captured_by_white, [0, 0, 0, 0, 0]);
+        assert_eq!(after_capture.captured_by_black, [1, 0, 0, 0, 0]);
+        assert_eq!(after_capture.advantage_for(Color::White), 0);
+        assert_eq!(after_capture.advantage_for(Color::Black), 5);
+    }
+
+    #[test]
+    fn moved_promoted_piece_still_shows_as_pawn_when_captured_and_promo_capture_records_target() {
+        use super::MaterialState;
+        use chess::Color;
+
+        let pgn = r#"
+            [FEN "r4r1k/4P3/8/8/8/8/8/4K3 w - - 0 1"]
+            1. exf8=Q+ Rxf8
+        "#;
+        let game = Game::parse_pgn(pgn).expect("valid promo capture PGN");
+        let start = game.positions[0];
+
+        // After 1. exf8=Q+: White captured a Rook, material is Q (9) vs R (5) => White +4.
+        let after_promo_capture = MaterialState::from_history(start, &game.moves[..1]);
+        assert_eq!(after_promo_capture.captured_by_white, [0, 0, 0, 1, 0]);
+        assert_eq!(after_promo_capture.captured_by_black, [0, 0, 0, 0, 0]);
+        assert_eq!(after_promo_capture.advantage_for(Color::White), 4);
+
+        // After 1... Rxf8: Black captured the promoted Queen -> recorded as Pawn, Black +5.
+        let after_recapture = MaterialState::from_history(start, &game.moves[..2]);
+        assert_eq!(after_recapture.captured_by_white, [0, 0, 0, 1, 0]);
+        assert_eq!(after_recapture.captured_by_black, [1, 0, 0, 0, 0]);
+        assert_eq!(after_recapture.advantage_for(Color::Black), 5);
+
+        // Promoted piece moves to a new square before getting captured.
+        let move_pgn = r#"
+            [FEN "7k/4P3/8/8/8/8/1r6/4K3 w - - 0 1"]
+            1. e8=Q+ Kg7 2. Qe2 Rxe2+
+        "#;
+        let moved = Game::parse_pgn(move_pgn).expect("valid moved promo PGN");
+        let moved_state = MaterialState::from_history(moved.positions[0], &moved.moves);
+        assert_eq!(moved_state.captured_by_black, [1, 0, 0, 0, 0]);
+        assert_eq!(moved_state.advantage_for(Color::Black), 5);
     }
 }

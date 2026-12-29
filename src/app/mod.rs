@@ -69,6 +69,7 @@ impl Render for ReviewApp {
         let piece_size = board_size / 8.0 * 0.93;
         let move_list_max_height = (viewport_height * 0.42).clamp(180.0, 430.0);
         let right_panel_max_height = (viewport_height - 168.0).max(260.0);
+        let material = self.current_material_state();
         let move_label = if let Some(id) = self.active_variation {
             self.variations
                 .node(id)
@@ -137,9 +138,19 @@ impl Render for ReviewApp {
                                     .flex_col()
                                     .items_center()
                                     .gap_4()
-                                    .child(self.player_bar(&self.game.black, board_size))
+                                    .child(self.player_bar(
+                                        &self.game.black,
+                                        Color::Black,
+                                        &material,
+                                        board_size,
+                                    ))
                                     .child(self.board(cx, board_size, piece_size))
-                                    .child(self.player_bar(&self.game.white, board_size)),
+                                    .child(self.player_bar(
+                                        &self.game.white,
+                                        Color::White,
+                                        &material,
+                                        board_size,
+                                    )),
                             ),
                     )
                     .child(
@@ -269,6 +280,27 @@ impl ReviewApp {
                 .current_analysis()
                 .map(engine::Analysis::score_label)
                 .unwrap_or_else(|| self.eval_transition_label.clone()),
+        }
+    }
+
+    pub(super) fn current_material_state(&self) -> crate::game::MaterialState {
+        let start = self.game.positions[0];
+        match self.current_position_ref() {
+            PositionRef::Mainline(ply) => {
+                crate::game::MaterialState::from_history(start, &self.game.moves[..ply])
+            }
+            PositionRef::Variation(id) => {
+                let Some((root_ply, var_moves)) = self.variations.path_from_mainline(id) else {
+                    return crate::game::MaterialState::from_history(
+                        start,
+                        &self.game.moves[..self.current_ply],
+                    );
+                };
+                let mut moves = Vec::with_capacity(root_ply + var_moves.len());
+                moves.extend_from_slice(&self.game.moves[..root_ply]);
+                moves.extend(var_moves);
+                crate::game::MaterialState::from_history(start, &moves)
+            }
         }
     }
 
