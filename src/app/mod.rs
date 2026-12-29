@@ -96,6 +96,30 @@ impl Render for ReviewApp {
             })
             .to_string();
 
+        let mut board_area = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_3();
+        let show_eval_bar =
+            self.live_analysis_enabled || self.analysis.iter().any(Option::is_some);
+        if show_eval_bar {
+            board_area = board_area.child(self.eval_bar(board_size));
+        }
+        board_area = board_area.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_4()
+                .child(self.player_bar(&self.game.black, Color::Black, &material, board_size))
+                .child(self.board(cx, board_size, piece_size))
+                .child(self.player_bar(&self.game.white, Color::White, &material, board_size)),
+        );
+
         div()
             .size_full()
             .relative()
@@ -122,37 +146,7 @@ impl Render for ReviewApp {
                     .flex()
                     .gap_6()
                     .p_6()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_3()
-                            .child(self.eval_bar(board_size))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(self.player_bar(
-                                        &self.game.black,
-                                        Color::Black,
-                                        &material,
-                                        board_size,
-                                    ))
-                                    .child(self.board(cx, board_size, piece_size))
-                                    .child(self.player_bar(
-                                        &self.game.white,
-                                        Color::White,
-                                        &material,
-                                        board_size,
-                                    )),
-                            ),
-                    )
+                    .child(board_area)
                     .child(
                         div()
                             .id("right-review-panel")
