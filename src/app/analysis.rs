@@ -48,12 +48,6 @@ impl ReviewApp {
         };
         let previous_eval = self.current_eval();
         let previous_eval_label = self.current_eval_label();
-        self.engine_status = format!(
-            "ENGINE: {}",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("selected")
-        );
         self.engine_path = Some(path);
         self.invalidate_analysis_run();
         self.eval_transition_from = previous_eval;

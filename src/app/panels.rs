@@ -19,33 +19,15 @@ impl ReviewApp {
             .border_color(rgb(0x29342c))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("ChessTomic"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x829087))
-                            .child("GAME REVIEW"),
-                    ),
+                    .text_xl()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("ChessTomic"),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x9fc9a9))
-                            .child(self.engine_status.clone()),
-                    )
                     .child(
                         self.action_button("Open PGN", "open-pgn", cx, |app, cx| app.open_pgn(cx)),
                     )

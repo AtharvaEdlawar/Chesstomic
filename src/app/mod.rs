@@ -41,7 +41,6 @@ struct ReviewApp {
     pgn_loaded: bool,
     search_limit: engine::SearchLimit,
     engine_path: Option<PathBuf>,
-    engine_status: String,
     analysis: Vec<Option<engine::Analysis>>,
     analysis_progress: Option<(usize, usize)>,
     analysis_error: Option<String>,
@@ -89,12 +88,8 @@ impl Render for ReviewApp {
             .as_ref()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
-            .unwrap_or(if self.pgn_loaded {
-                "Pasted PGN"
-            } else {
-                "No PGN loaded"
-            })
-            .to_string();
+            .map(str::to_string)
+            .or_else(|| self.pgn_loaded.then(|| "Pasted PGN".to_string()));
 
         let mut board_area = div()
             .flex_1()
@@ -162,20 +157,19 @@ impl Render for ReviewApp {
             )
             .child(
                 div()
-                    .h(px(56.0))
+                    .h(px(40.0))
                     .px(px(28.0))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
                     .border_t_1()
                     .border_color(rgb(0x29342c))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0x829087))
-                            .child("LOCAL GAME REVIEW"),
-                    )
-                    .child(div().text_sm().text_color(rgb(0x9ba69e)).child(pgn_label)),
+                            .text_color(rgb(0x9ba69e))
+                            .child(pgn_label.unwrap_or_default()),
+                    ),
             )
             .child(self.drag_overlay(piece_size))
     }
@@ -603,11 +597,6 @@ pub fn run() {
         .run(|cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1320.0), px(900.0)), cx);
             let engine_path = analysis::find_stockfish();
-            let engine_status = if engine_path.is_some() {
-                "STOCKFISH READY"
-            } else {
-                "ENGINE OFFLINE"
-            };
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -634,7 +623,6 @@ pub fn run() {
                         pgn_path: None,
                         pgn_loaded: false,
                         search_limit: engine::SearchLimit::MoveTime(500),
-                        engine_status: engine_status.into(),
                         engine_path,
                         analysis: vec![None; 1],
                         analysis_progress: None,
