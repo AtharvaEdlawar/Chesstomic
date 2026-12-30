@@ -36,12 +36,27 @@ impl ReviewApp {
                 div()
                     .flex_1()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap_3()
                     .px_4()
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Import a PGN to begin."),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("Import a PGN to begin."),
+                    )
+                    .child(
+                        self.action_button("Open PGN", "empty-open-pgn", cx, |app, cx| {
+                            app.open_pgn(cx)
+                        }),
+                    )
+                    .child(
+                        self.action_button("Paste PGN", "empty-paste-pgn", cx, |app, cx| {
+                            app.paste_pgn(cx)
+                        }),
+                    ),
             );
         } else {
             content = content.child(self.summary_players());
@@ -1051,6 +1066,16 @@ impl ReviewApp {
                             ),
                     ),
             );
+
+        panel = panel.child(div().px_3().pt_2().child(self.action_button(
+            "Summary",
+            "show-summary",
+            cx,
+            |app, cx| {
+                app.review_mode = false;
+                cx.notify();
+            },
+        )));
 
         if !is_variation && self.pgn_loaded && !self.has_game_analysis {
             panel = panel.child(div().px_3().pt_2().child(self.analysis_button(cx)));

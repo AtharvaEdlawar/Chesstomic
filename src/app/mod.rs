@@ -23,7 +23,7 @@ use gpui_platform::application;
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 
-const MAX_BOARD_SIZE: f32 = 620.0;
+const MAX_BOARD_SIZE: f32 = 760.0;
 const MIN_BOARD_SIZE: f32 = 220.0;
 
 struct ReviewApp {
@@ -592,7 +592,7 @@ fn responsive_board_size(
     panel_width: f32,
 ) -> f32 {
     let available_width =
-        (viewport_width - sidebar_width - panel_width - 140.0).max(MIN_BOARD_SIZE);
+        (viewport_width - sidebar_width - panel_width - 120.0).max(MIN_BOARD_SIZE);
     let available_height = (viewport_height - 140.0).max(MIN_BOARD_SIZE);
     available_width.min(available_height).min(MAX_BOARD_SIZE)
 }
@@ -717,7 +717,7 @@ enum ReviewArrow {
 
 #[cfg(test)]
 mod tests {
-    use super::move_sound;
+    use super::{MAX_BOARD_SIZE, move_sound, responsive_board_size};
     use crate::audio::SoundEvent;
     use chess::{Board, ChessMove, MoveGen, Piece, Square};
     use std::str::FromStr;
@@ -777,5 +777,15 @@ mod tests {
             ),
             SoundEvent::Checkmate
         );
+    }
+
+    #[test]
+    fn board_size_uses_available_viewport_and_scales_up_on_large_windows() {
+        let full_size = responsive_board_size(1320.0, 900.0, 211.0, 350.0);
+        let small_window = responsive_board_size(900.0, 600.0, 176.0, 243.0);
+        let large_window = responsive_board_size(1920.0, 1080.0, 224.0, 350.0);
+        assert!(full_size > 620.0);
+        assert!(small_window < full_size);
+        assert_eq!(large_window, MAX_BOARD_SIZE);
     }
 }
