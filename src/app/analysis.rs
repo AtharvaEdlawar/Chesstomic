@@ -65,7 +65,16 @@ impl ReviewApp {
     }
 
     pub(super) fn analyze_game(&mut self, cx: &mut Context<Self>) {
-        if self.active_analysis_run_id.is_some() {
+        if !can_start_analysis(self.pgn_loaded, self.active_analysis_run_id) {
+            return;
+        }
+        let cache_key = game_cache_key(&self.game);
+        if let Some(results) = load_cached_analysis(&cache_key, self.game.positions.len()) {
+            self.analysis = results.into_iter().map(Some).collect();
+            self.has_game_analysis = true;
+            self.analysis_error = None;
+            self.analysis_progress = None;
+            cx.notify();
             return;
         }
         let Some(executable) = self.engine_path.clone() else {
@@ -136,7 +145,6 @@ impl ReviewApp {
                             ..
                         } => {
                             app.analysis_progress = Some((done, total));
-                            app.has_game_analysis = true;
                             let previous_eval = app.eval_at(position_index);
                             if let Some(slot) = app.analysis.get_mut(position_index) {
                                 *slot = Some(analysis);
@@ -158,6 +166,7 @@ impl ReviewApp {
                                     &book.book_moves,
                                 );
                             }
+                            save_cached_analysis(&cache_key, &results);
                             app.analysis = results.into_iter().map(Some).collect();
                             app.has_game_analysis = true;
                             app.analysis_progress = None;
@@ -170,6 +179,7 @@ impl ReviewApp {
                             app.analysis_progress = None;
                             app.active_analysis_run_id = None;
                             app.analysis_cancel = None;
+                            app.analysis_error = Some("Analysis did not finish.".into());
                         }
                         AnalysisUpdate::Finished {
                             result: Err(error), ..
@@ -313,7 +323,9 @@ impl ReviewApp {
         }
         self.active_analysis_run_id = None;
         self.analysis_progress = None;
-        self.notice = "Analysis cancelled; completed positions are kept.".into();
+        self.analysis_error = Some("Analysis cancelled.".into());
+        self.has_game_analysis = false;
+        self.notice = "Analysis cancelled.".into();
         self.notice_is_error = false;
         cx.notify();
     }
@@ -365,8 +377,148 @@ impl ReviewApp {
     }
 }
 
+pub(super) fn game_cache_key(game: &Game) -> String {
+    let mut key = format!("{}|", game.positions[0]);
+    for mv in &game.moves {
+        key.push_str(&uci_move(mv));
+        key.push(' ');
+    }
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in key.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn analysis_cache_path(key: &str) -> Option<PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    Some(
+        root.join("ChessTomic")
+            .join("analysis")
+            .join(format!("{key}.cache")),
+    )
+}
+
+fn save_cached_analysis(key: &str, results: &[engine::Analysis]) {
+    let Some(path) = analysis_cache_path(key) else {
+        return;
+    };
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut text = format!("CHESSTOMIC-ANALYSIS-1\n{}\n", results.len());
+    for result in results {
+        text.push_str(&format!(
+            "{}|{}|{}|{}|",
+            result.depth,
+            result.white_score_cp.map_or("_".into(), |v| v.to_string()),
+            result.white_mate_in.map_or("_".into(), |v| v.to_string()),
+            match result.terminal {
+                Some(engine::TerminalResult::WhiteWins) => "W",
+                Some(engine::TerminalResult::BlackWins) => "B",
+                Some(engine::TerminalResult::Draw) => "D",
+                None => "_",
+            }
+        ));
+        for candidate in &result.candidates {
+            text.push_str(&format!(
+                "{}~{}~{}~{}~{};",
+                candidate.rank,
+                candidate
+                    .white_score_cp
+                    .map_or("_".into(), |v| v.to_string()),
+                candidate
+                    .white_mate_in
+                    .map_or("_".into(), |v| v.to_string()),
+                hex_encode(candidate.principal_variation.as_bytes()),
+                hex_encode(candidate.best_move.as_bytes())
+            ));
+        }
+        text.push('\n');
+    }
+    let temporary = path.with_extension("cache.tmp");
+    if std::fs::write(&temporary, text).is_ok() {
+        let _ = std::fs::rename(temporary, path);
+    }
+}
+
+pub(super) fn load_cached_analysis(key: &str, expected: usize) -> Option<Vec<engine::Analysis>> {
+    let path = analysis_cache_path(key)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "CHESSTOMIC-ANALYSIS-1" || lines.next()?.parse::<usize>().ok()? != expected
+    {
+        return None;
+    }
+    let mut results = Vec::with_capacity(expected);
+    for line in lines {
+        let mut fields = line.splitn(5, '|');
+        let depth = fields.next()?.parse().ok()?;
+        let score = parse_optional_i32(fields.next()?)?;
+        let mate = parse_optional_i32(fields.next()?)?;
+        let terminal = match fields.next()? {
+            "W" => Some(engine::TerminalResult::WhiteWins),
+            "B" => Some(engine::TerminalResult::BlackWins),
+            "D" => Some(engine::TerminalResult::Draw),
+            "_" => None,
+            _ => return None,
+        };
+        let candidates = fields
+            .next()?
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut c = s.split('~');
+                Some(engine::Candidate {
+                    rank: c.next()?.parse().ok()?,
+                    white_score_cp: parse_optional_i32(c.next()?)?,
+                    white_mate_in: parse_optional_i32(c.next()?)?,
+                    principal_variation: String::from_utf8(hex_decode(c.next()?)?).ok()?,
+                    best_move: String::from_utf8(hex_decode(c.next()?)?).ok()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        results.push(engine::Analysis {
+            depth,
+            candidates,
+            white_score_cp: score,
+            white_mate_in: mate,
+            terminal,
+        });
+    }
+    (results.len() == expected).then_some(results)
+}
+
+fn parse_optional_i32(value: &str) -> Option<Option<i32>> {
+    if value == "_" {
+        Some(None)
+    } else {
+        value.parse().ok().map(Some)
+    }
+}
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
 fn accepts_analysis_update(active_run_id: Option<u64>, update_run_id: u64) -> bool {
     active_run_id == Some(update_run_id)
+}
+
+fn can_start_analysis(game_loaded: bool, active_run_id: Option<u64>) -> bool {
+    game_loaded && active_run_id.is_none()
 }
 
 fn analysis_positions(game: &Game) -> Vec<engine::Position> {
@@ -396,7 +548,14 @@ pub(super) fn find_stockfish() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::accepts_analysis_update;
+    use super::{accepts_analysis_update, can_start_analysis};
+
+    #[test]
+    fn rapid_analysis_clicks_are_rejected_while_a_run_is_active() {
+        assert!(can_start_analysis(true, None));
+        assert!(!can_start_analysis(true, Some(8)));
+        assert!(!can_start_analysis(false, None));
+    }
 
     #[test]
     fn outdated_analysis_run_results_are_rejected() {

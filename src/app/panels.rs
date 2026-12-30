@@ -8,6 +8,43 @@ use gpui::{
 use std::time::Duration;
 
 impl ReviewApp {
+    fn analysis_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some((label, disabled)) = analysis_button_state(
+            self.pgn_loaded,
+            self.analysis_progress,
+            self.has_game_analysis,
+            self.analysis_error.is_some(),
+        ) else {
+            return div().into_any_element();
+        };
+        let mut button = div()
+            .id("analyze-game")
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(if disabled {
+                theme::SURFACE_MUTED
+            } else {
+                theme::ACCENT
+            }))
+            .text_color(rgb(if disabled {
+                theme::TEXT_SECONDARY
+            } else {
+                theme::ACCENT_TEXT
+            }))
+            .text_sm()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(label);
+        if !disabled {
+            button = button
+                .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| app.analyze_game(cx)));
+        }
+        button.into_any_element()
+    }
+
     pub(super) fn sidebar(
         &self,
         sidebar_width: f32,
@@ -115,10 +152,7 @@ impl ReviewApp {
                         )
                         .into_any_element()
                     } else {
-                        self.sidebar_button("Analyze game", "analyze-game", false, cx, |app, cx| {
-                            app.analyze_game(cx)
-                        })
-                        .into_any_element()
+                        div().into_any_element()
                     })
                     .child(self.sidebar_button(
                         "Choose engine",
@@ -576,6 +610,9 @@ impl ReviewApp {
                     ),
             );
 
+        if !is_variation && self.pgn_loaded {
+            panel = panel.child(div().px_3().pt_2().child(self.analysis_button(cx)));
+        }
         if !self.notice.is_empty() {
             panel = panel.child(div().px_3().pt_2().child(self.feedback()));
         }
@@ -1169,6 +1206,51 @@ impl ReviewApp {
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| app.adjust_search_limit(delta, cx)))
             .child(label)
+    }
+}
+
+fn analysis_button_state(
+    game_loaded: bool,
+    progress: Option<(usize, usize)>,
+    analyzed: bool,
+    failed: bool,
+) -> Option<(String, bool)> {
+    if !game_loaded {
+        None
+    } else if let Some((completed, total)) = progress {
+        Some((format!("Analyzing {completed}/{total}"), true))
+    } else if analyzed {
+        Some(("Analyzed ✓".into(), true))
+    } else if failed {
+        Some(("Retry analysis".into(), false))
+    } else {
+        Some(("Analyze game".into(), false))
+    }
+}
+
+#[cfg(test)]
+mod analysis_button_tests {
+    use super::analysis_button_state;
+
+    #[test]
+    fn analysis_button_shows_the_requested_states() {
+        assert_eq!(analysis_button_state(false, None, false, false), None);
+        assert_eq!(
+            analysis_button_state(true, None, false, false),
+            Some(("Analyze game".into(), false))
+        );
+        assert_eq!(
+            analysis_button_state(true, Some((12, 60)), false, false),
+            Some(("Analyzing 12/60".into(), true))
+        );
+        assert_eq!(
+            analysis_button_state(true, None, true, false),
+            Some(("Analyzed ✓".into(), true))
+        );
+        assert_eq!(
+            analysis_button_state(true, None, false, true),
+            Some(("Retry analysis".into(), false))
+        );
     }
 }
 

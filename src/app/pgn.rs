@@ -6,13 +6,6 @@ use std::path::PathBuf;
 
 impl ReviewApp {
     pub(super) fn open_pgn(&mut self, cx: &mut Context<Self>) {
-        if self.analysis_progress.is_some() {
-            self.notice =
-                "Wait for whole-game analysis to finish before loading another PGN.".into();
-            self.notice_is_error = true;
-            cx.notify();
-            return;
-        }
         let Some(path) = FileDialog::new()
             .add_filter("PGN files", &["pgn", "txt"])
             .pick_file()
@@ -30,13 +23,6 @@ impl ReviewApp {
     }
 
     pub(super) fn paste_pgn(&mut self, cx: &mut Context<Self>) {
-        if self.analysis_progress.is_some() {
-            self.notice =
-                "Wait for whole-game analysis to finish before loading another PGN.".into();
-            self.notice_is_error = true;
-            cx.notify();
-            return;
-        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.notice = "Copy PGN text first, then choose Paste PGN.".into();
             self.notice_is_error = true;
@@ -63,8 +49,15 @@ impl ReviewApp {
                 self.pgn_path = path;
                 self.pgn_loaded = true;
                 self.invalidate_analysis_run();
-                self.analysis = vec![None; self.game.positions.len()];
-                self.has_game_analysis = false;
+                let cached = super::analysis::load_cached_analysis(
+                    &super::analysis::game_cache_key(&self.game),
+                    self.game.positions.len(),
+                );
+                self.analysis = cached
+                    .as_ref()
+                    .map(|results| results.iter().cloned().map(Some).collect())
+                    .unwrap_or_else(|| vec![None; self.game.positions.len()]);
+                self.has_game_analysis = cached.is_some();
                 self.accuracy = None;
                 self.accuracy_depth = None;
                 self.eval_transition_from = previous_eval;
