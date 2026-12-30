@@ -48,6 +48,7 @@ impl ReviewApp {
                 self.game = game;
                 self.pgn_path = path;
                 self.pgn_loaded = true;
+                self.review_mode = false;
                 self.invalidate_analysis_run();
                 let cached = super::analysis::load_cached_analysis(
                     &super::analysis::game_cache_key(&self.game),
@@ -58,7 +59,9 @@ impl ReviewApp {
                     .map(|results| results.iter().cloned().map(Some).collect())
                     .unwrap_or_else(|| vec![None; self.game.positions.len()]);
                 self.has_game_analysis = cached.is_some();
-                self.accuracy = None;
+                self.accuracy = cached.as_ref().and_then(|results| {
+                    super::analysis::calculate_game_accuracy(&self.game, results)
+                });
                 self.accuracy_depth = None;
                 self.eval_transition_from = previous_eval;
                 self.eval_transition_label = "--".into();

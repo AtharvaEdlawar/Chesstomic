@@ -291,6 +291,86 @@ pub const CAPTURED_PIECE_ORDER: [Piece; 5] = [
     Piece::Queen,
 ];
 
+pub fn san_for_move(board: &Board, mv: ChessMove) -> String {
+    let piece = board
+        .piece_on(mv.get_source())
+        .expect("legal move has a piece");
+    let capture = board.piece_on(mv.get_dest()).is_some()
+        || (piece == Piece::Pawn && mv.get_source().get_file() != mv.get_dest().get_file());
+    let mut san = if piece == Piece::King
+        && mv
+            .get_source()
+            .get_file()
+            .to_index()
+            .abs_diff(mv.get_dest().get_file().to_index())
+            > 1
+    {
+        if mv.get_dest().get_file().to_index() > mv.get_source().get_file().to_index() {
+            "O-O".to_string()
+        } else {
+            "O-O-O".to_string()
+        }
+    } else {
+        let mut value = String::new();
+        if piece != Piece::Pawn {
+            value.push(match piece {
+                Piece::King => 'K',
+                Piece::Queen => 'Q',
+                Piece::Rook => 'R',
+                Piece::Bishop => 'B',
+                Piece::Knight => 'N',
+                Piece::Pawn => unreachable!(),
+            });
+            let alternatives = MoveGen::new_legal(board)
+                .filter(|other| {
+                    *other != mv
+                        && other.get_dest() == mv.get_dest()
+                        && board.piece_on(other.get_source()) == Some(piece)
+                })
+                .collect::<Vec<_>>();
+            if !alternatives.is_empty() {
+                let same_file = alternatives
+                    .iter()
+                    .any(|other| other.get_source().get_file() == mv.get_source().get_file());
+                let same_rank = alternatives
+                    .iter()
+                    .any(|other| other.get_source().get_rank() == mv.get_source().get_rank());
+                if !same_file {
+                    value.push((b'a' + mv.get_source().get_file().to_index() as u8) as char);
+                } else if !same_rank {
+                    value.push((b'1' + mv.get_source().get_rank().to_index() as u8) as char);
+                } else {
+                    value.push_str(&mv.get_source().to_string());
+                }
+            }
+        } else if capture {
+            value.push((b'a' + mv.get_source().get_file().to_index() as u8) as char);
+        }
+        if capture {
+            value.push('x');
+        }
+        value.push_str(&mv.get_dest().to_string());
+        if let Some(promotion) = mv.get_promotion() {
+            value.push('=');
+            value.push(match promotion {
+                Piece::Queen => 'Q',
+                Piece::Rook => 'R',
+                Piece::Bishop => 'B',
+                Piece::Knight => 'N',
+                Piece::King | Piece::Pawn => unreachable!(),
+            });
+        }
+        value
+    };
+    let next = board.make_move_new(mv);
+    if next.status() == BoardStatus::Checkmate {
+        san.push('#');
+    } else if next.checkers().popcnt() > 0 {
+        san.push('+');
+    }
+    san
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaterialState {
     /// Opponent pieces captured by White, ordered by `CAPTURED_PIECE_ORDER`.
@@ -404,7 +484,8 @@ pub fn square_at(row: usize, col: usize) -> Square {
 
 #[cfg(test)]
 mod tests {
-    use super::Game;
+    use super::{Game, san_for_move};
+    use chess::{MoveGen, Square};
 
     #[test]
     fn parses_the_uploaded_chess_com_game() {
@@ -439,6 +520,16 @@ mod tests {
                 .join(" "),
             "7k/1pp4p/p2p4/4p1r1/8/1BP2qP1/PP6/6K1 w - -"
         );
+    }
+
+    #[test]
+    fn formats_variation_capture_with_normal_san() {
+        let game = Game::parse_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6").unwrap();
+        let board = game.positions[6];
+        let capture = MoveGen::new_legal(&board)
+            .find(|mv| mv.get_source() == Square::B5 && mv.get_dest() == Square::C6)
+            .unwrap();
+        assert_eq!(san_for_move(&board, capture), "Bxc6");
     }
 
     #[test]

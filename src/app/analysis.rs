@@ -70,6 +70,7 @@ impl ReviewApp {
         }
         let cache_key = game_cache_key(&self.game);
         if let Some(results) = load_cached_analysis(&cache_key, self.game.positions.len()) {
+            self.accuracy = calculate_game_accuracy(&self.game, &results);
             self.analysis = results.into_iter().map(Some).collect();
             self.has_game_analysis = true;
             self.analysis_error = None;
@@ -158,14 +159,7 @@ impl ReviewApp {
                             result: Ok(Some(results)),
                             ..
                         } => {
-                            if app.accuracy_depth.is_some() {
-                                let book = crate::book::review_game(&app.game);
-                                app.accuracy = crate::accuracy::calculate_game_accuracy(
-                                    &app.game.positions,
-                                    &results,
-                                    &book.book_moves,
-                                );
-                            }
+                            app.accuracy = calculate_game_accuracy(&app.game, &results);
                             save_cached_analysis(&cache_key, &results);
                             app.analysis = results.into_iter().map(Some).collect();
                             app.has_game_analysis = true;
@@ -250,9 +244,12 @@ impl ReviewApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                if app.active_live_run_id != Some(update.run_id)
-                    || app.current_position_ref() != update.target
-                    || !app.live_analysis_enabled
+                if !accepts_live_analysis_update(
+                    app.active_live_run_id,
+                    update.run_id,
+                    app.current_position_ref(),
+                    update.target,
+                ) || !app.live_analysis_enabled
                 {
                     return;
                 }
@@ -391,6 +388,14 @@ pub(super) fn game_cache_key(game: &Game) -> String {
     format!("{hash:016x}")
 }
 
+pub(super) fn calculate_game_accuracy(
+    game: &Game,
+    results: &[engine::Analysis],
+) -> Option<crate::accuracy::GameAccuracy> {
+    let book = crate::book::review_game(game);
+    crate::accuracy::calculate_game_accuracy(&game.positions, results, &book.book_moves)
+}
+
 fn analysis_cache_path(key: &str) -> Option<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -521,6 +526,15 @@ fn can_start_analysis(game_loaded: bool, active_run_id: Option<u64>) -> bool {
     game_loaded && active_run_id.is_none()
 }
 
+fn accepts_live_analysis_update(
+    active_run_id: Option<u64>,
+    update_run_id: u64,
+    current_target: PositionRef,
+    update_target: PositionRef,
+) -> bool {
+    active_run_id == Some(update_run_id) && current_target == update_target
+}
+
 fn analysis_positions(game: &Game) -> Vec<engine::Position> {
     let starting_fen = game.positions[0].to_string();
     (0..game.positions.len())
@@ -548,13 +562,30 @@ pub(super) fn find_stockfish() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts_analysis_update, can_start_analysis};
+    use super::{accepts_analysis_update, accepts_live_analysis_update, can_start_analysis};
+    use crate::variations::PositionRef;
 
     #[test]
     fn rapid_analysis_clicks_are_rejected_while_a_run_is_active() {
         assert!(can_start_analysis(true, None));
         assert!(!can_start_analysis(true, Some(8)));
         assert!(!can_start_analysis(false, None));
+    }
+
+    #[test]
+    fn live_results_for_earlier_positions_are_rejected() {
+        assert!(accepts_live_analysis_update(
+            Some(7),
+            7,
+            PositionRef::Mainline(4),
+            PositionRef::Mainline(4)
+        ));
+        assert!(!accepts_live_analysis_update(
+            Some(8),
+            7,
+            PositionRef::Mainline(5),
+            PositionRef::Mainline(4)
+        ));
     }
 
     #[test]

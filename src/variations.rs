@@ -13,6 +13,7 @@ pub struct VariationNode {
     pub mv: ChessMove,
     pub board: Board,
     pub analysis: Option<Analysis>,
+    deleted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -28,12 +29,13 @@ impl VariationTree {
             mv,
             board,
             analysis: None,
+            deleted: false,
         });
         id
     }
 
     pub fn node(&self, id: usize) -> Option<&VariationNode> {
-        self.nodes.get(id)
+        self.nodes.get(id).filter(|node| !node.deleted)
     }
 
     pub fn set_analysis(&mut self, id: usize, analysis: Analysis) {
@@ -49,15 +51,44 @@ impl VariationTree {
     }
 
     pub fn child_after(&self, parent: PositionRef) -> Option<usize> {
-        self.nodes.iter().position(|node| node.parent == parent)
+        self.nodes
+            .iter()
+            .position(|node| !node.deleted && node.parent == parent)
+    }
+
+    pub fn child_matching(&self, parent: PositionRef, mv: ChessMove) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|node| !node.deleted && node.parent == parent && node.mv == mv)
     }
 
     pub fn moves_from(&self, parent: PositionRef) -> Vec<(usize, ChessMove)> {
         self.nodes
             .iter()
             .enumerate()
-            .filter_map(|(id, node)| (node.parent == parent).then_some((id, node.mv)))
+            .filter_map(|(id, node)| {
+                (!node.deleted && node.parent == parent).then_some((id, node.mv))
+            })
             .collect()
+    }
+
+    pub fn delete_subtree(&mut self, root: usize) {
+        if self.node(root).is_none() {
+            return;
+        }
+        let parent_ref = PositionRef::Variation(root);
+        let descendants = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(id, child)| (!child.deleted && child.parent == parent_ref).then_some(id))
+            .collect::<Vec<_>>();
+        for child in descendants {
+            self.delete_subtree(child);
+        }
+        if let Some(node) = self.nodes.get_mut(root) {
+            node.deleted = true;
+        }
     }
 
     pub fn path_from_mainline(&self, id: usize) -> Option<(usize, Vec<ChessMove>)> {
@@ -115,32 +146,66 @@ mod tests {
 
     #[test]
     fn separate_branches_keep_parent_positions_and_are_reversible() {
-        let game = Game::start_position();
+        let game = Game::parse_pgn("1. e4 e5 2. Nf3 Nc6").unwrap();
         let original_moves = game.moves.clone();
+        let original_positions = game.positions.clone();
         let mut tree = VariationTree::default();
-        let root = PositionRef::Mainline(10);
-        let board = Board::default();
-        let first = mv(board, Square::E2, Square::E4);
+        let root = PositionRef::Mainline(2);
+        let board = game.positions[2];
+        let first = mv(board, Square::B1, Square::C3);
         let first_id = tree.append(root, first, board.make_move_new(first));
         let first_board = tree.node(first_id).unwrap().board;
-        let second = mv(first_board, Square::E7, Square::E5);
+        let second = mv(first_board, Square::D7, Square::D6);
         let second_id = tree.append(
             PositionRef::Variation(first_id),
             second,
             first_board.make_move_new(second),
         );
-        assert_eq!(tree.path_from_mainline(second_id).unwrap().0, 10);
+        let alternate = mv(board, Square::D2, Square::D4);
+        tree.append(root, alternate, board.make_move_new(alternate));
+        let end_board = *game.positions.last().unwrap();
+        let end_move = mv(end_board, Square::D2, Square::D4);
+        let end_id = tree.append(
+            PositionRef::Mainline(game.moves.len()),
+            end_move,
+            end_board.make_move_new(end_move),
+        );
+        assert_eq!(tree.path_from_mainline(second_id).unwrap().0, 2);
         assert_eq!(
             tree.path_from_mainline(second_id).unwrap().1,
             vec![first, second]
         );
         assert_eq!(tree.child_after(root), Some(first_id));
+        assert_eq!(tree.moves_from(root).len(), 2);
+        assert_eq!(tree.path_from_mainline(end_id).unwrap().0, game.moves.len());
         assert_eq!(
             tree.child_after(PositionRef::Variation(first_id)),
             Some(second_id)
         );
         assert_eq!(game.moves, original_moves);
-        assert_eq!(game.positions.len(), 1);
+        assert_eq!(game.positions, original_positions);
+    }
+
+    #[test]
+    fn matching_children_are_reused_and_subtree_deletion_removes_nested_lines() {
+        let board = Board::default();
+        let first_move = mv(board, Square::E2, Square::E4);
+        let first = board.make_move_new(first_move);
+        let mut tree = VariationTree::default();
+        let root = tree.append(PositionRef::Mainline(0), first_move, first);
+        let reply = mv(first, Square::E7, Square::E5);
+        tree.append(
+            PositionRef::Variation(root),
+            reply,
+            first.make_move_new(reply),
+        );
+        assert_eq!(
+            tree.child_matching(PositionRef::Mainline(0), first_move),
+            Some(root)
+        );
+        tree.delete_subtree(root);
+        assert!(tree.moves_from(PositionRef::Mainline(0)).is_empty());
+        assert!(tree.node(root).is_none());
     }
 
     #[test]

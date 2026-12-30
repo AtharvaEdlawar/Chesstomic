@@ -32,7 +32,6 @@ struct ReviewApp {
     current_ply: usize,
     variations: VariationTree,
     active_variation: Option<usize>,
-    side_line_mode: bool,
     selected: Option<Square>,
     pending_promotion: Option<(Square, Square)>,
     arrows: Vec<(Square, Square)>,
@@ -43,6 +42,7 @@ struct ReviewApp {
     drag_position: Option<Point<Pixels>>,
     pgn_path: Option<PathBuf>,
     pgn_loaded: bool,
+    review_mode: bool,
     search_limit: engine::SearchLimit,
     engine_path: Option<PathBuf>,
     analysis: Vec<Option<engine::Analysis>>,
@@ -177,8 +177,11 @@ impl Render for ReviewApp {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(self.engine_panel(cx))
-                            .child(self.moves_panel(move_label, cx)),
+                            .child(if self.review_mode {
+                                self.review_panel(move_label, cx).into_any_element()
+                            } else {
+                                self.summary_panel(cx).into_any_element()
+                            }),
                     ),
             )
             .child(self.drag_overlay(piece_size))
@@ -186,24 +189,13 @@ impl Render for ReviewApp {
 }
 
 impl ReviewApp {
-    pub(super) fn toggle_side_line_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.side_line_mode = enabled;
-        self.selected = None;
-        cx.notify();
-    }
-
     fn navigate_with_arrow(&mut self, direction: ReviewArrow, cx: &mut Context<Self>) {
-        if self.active_variation.is_some() {
-            match direction {
-                ReviewArrow::Left => self.step_previous(cx),
-                ReviewArrow::Right => self.step_next(cx),
-                ReviewArrow::Up => self.navigate_to(0, cx),
-                ReviewArrow::Down => self.navigate_to(self.game.moves.len(), cx),
-            }
-            return;
+        match direction {
+            ReviewArrow::Left => self.step_previous(cx),
+            ReviewArrow::Right => self.step_next(cx),
+            ReviewArrow::Up => self.navigate_to(0, cx),
+            ReviewArrow::Down => self.step_to_line_end(cx),
         }
-        let target = keyboard_navigation_target(self.current_ply, self.game.moves.len(), direction);
-        self.navigate_to(target, cx);
     }
 
     pub(super) fn current_position_ref(&self) -> PositionRef {
@@ -224,12 +216,7 @@ impl ReviewApp {
     }
 
     pub(super) fn can_make_move(&self) -> bool {
-        match self.current_position_ref() {
-            PositionRef::Mainline(ply) => {
-                can_edit_mainline(ply, self.game.moves.len(), self.side_line_mode)
-            }
-            position @ PositionRef::Variation(_) => self.variations.moves_from(position).is_empty(),
-        }
+        self.current_board().status() == BoardStatus::Ongoing
     }
 
     pub(super) fn shows_analysis(&self) -> bool {
@@ -335,35 +322,6 @@ impl ReviewApp {
         }
     }
 
-    pub(super) fn current_line(&self) -> (usize, Vec<(PositionRef, ChessMove)>) {
-        match self.active_variation {
-            None => (
-                0,
-                self.game
-                    .moves
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(index, mv)| (PositionRef::Mainline(index + 1), mv))
-                    .collect(),
-            ),
-            Some(id) => {
-                let Some((base_ply, ids)) = self.variations.path_ids_from_mainline(id) else {
-                    return (0, Vec::new());
-                };
-                let line = ids
-                    .into_iter()
-                    .filter_map(|id| {
-                        self.variations
-                            .node(id)
-                            .map(|node| (PositionRef::Variation(id), node.mv))
-                    })
-                    .collect();
-                (base_ply, line)
-            }
-        }
-    }
-
     fn move_review_data(&self) -> (Vec<Option<MoveLabel>>, Vec<Option<String>>, Option<String>) {
         let assessments =
             move_labels::assess_game(&self.game.moves, &self.game.positions, &self.analysis);
@@ -425,13 +383,8 @@ impl ReviewApp {
     }
 
     pub(super) fn navigate_to(&mut self, ply: usize, cx: &mut Context<Self>) {
-        let side_line_mode_changed = self.side_line_mode;
-        self.side_line_mode = false;
         let next_ply = ply.min(self.game.moves.len());
         if next_ply == self.current_ply && self.active_variation.is_none() {
-            if side_line_mode_changed {
-                cx.notify();
-            }
             return;
         }
         let previous_eval = self.current_eval();
@@ -486,13 +439,28 @@ impl ReviewApp {
         let previous_eval = self.current_eval();
         let previous_eval_label = self.current_eval_label();
         self.cancel_live_analysis();
-        let parent = self.current_position_ref();
-        if let Some(child) = self.variations.child_after(parent) {
-            self.active_variation = Some(child);
-        } else if self.active_variation.is_none() {
-            self.current_ply = (self.current_ply + 1).min(self.game.moves.len());
+        match self.current_position_ref() {
+            PositionRef::Variation(id) => {
+                if let Some(child) = self.variations.child_after(PositionRef::Variation(id)) {
+                    self.active_variation = Some(child);
+                }
+            }
+            PositionRef::Mainline(ply) => {
+                self.current_ply = (ply + 1).min(self.game.moves.len());
+            }
         }
         self.finish_position_navigation(previous_eval, previous_eval_label, cx);
+    }
+
+    pub(super) fn step_to_line_end(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut id) = self.active_variation {
+            while let Some(child) = self.variations.child_after(PositionRef::Variation(id)) {
+                id = child;
+            }
+            self.navigate_to_variation(id, cx);
+        } else {
+            self.navigate_to(self.game.moves.len(), cx);
+        }
     }
 
     pub(super) fn back_to_game(&mut self, cx: &mut Context<Self>) {
@@ -510,18 +478,47 @@ impl ReviewApp {
         self.finish_position_navigation(previous_eval, previous_eval_label, cx);
     }
 
+    pub(super) fn delete_variation(&mut self, root: usize, cx: &mut Context<Self>) {
+        let Some(parent) = self.variations.node(root).map(|node| node.parent) else {
+            return;
+        };
+        let active_inside = self.active_variation.is_some_and(|active| {
+            self.variations
+                .path_ids_from_mainline(active)
+                .is_some_and(|(_, path)| path.contains(&root))
+        });
+        let previous_eval = self.current_eval();
+        let previous_eval_label = self.current_eval_label();
+        self.variations.delete_subtree(root);
+        if active_inside {
+            self.cancel_live_analysis();
+            match parent {
+                PositionRef::Mainline(ply) => {
+                    self.active_variation = None;
+                    self.current_ply = ply;
+                }
+                PositionRef::Variation(id) => self.active_variation = Some(id),
+            }
+            self.finish_position_navigation(previous_eval, previous_eval_label, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn finish_position_navigation(
         &mut self,
         previous_eval: f32,
         previous_eval_label: String,
         cx: &mut Context<Self>,
     ) {
-        self.side_line_mode = false;
         self.selected = None;
         self.pending_promotion = None;
         self.eval_transition_from = previous_eval;
         self.eval_transition_label = previous_eval_label;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
+        self.arrows.clear();
+        self.arrow_start = None;
+        self.arrow_hover = None;
         if self.live_analysis_enabled {
             self.start_live_analysis(cx);
         }
@@ -668,7 +665,6 @@ pub fn run() {
                         current_ply: 0,
                         variations: VariationTree::default(),
                         active_variation: None,
-                        side_line_mode: false,
                         selected: None,
                         pending_promotion: None,
                         arrows: Vec::new(),
@@ -679,6 +675,7 @@ pub fn run() {
                         drag_position: None,
                         pgn_path: None,
                         pgn_loaded: false,
+                        review_mode: false,
                         search_limit: engine::SearchLimit::MoveTime(500),
                         engine_path,
                         analysis: vec![None; 1],
@@ -718,22 +715,9 @@ enum ReviewArrow {
     Down,
 }
 
-fn keyboard_navigation_target(current: usize, total: usize, direction: ReviewArrow) -> usize {
-    match direction {
-        ReviewArrow::Left => current.saturating_sub(1),
-        ReviewArrow::Right => current.saturating_add(1).min(total),
-        ReviewArrow::Up => 0,
-        ReviewArrow::Down => total,
-    }
-}
-
-fn can_edit_mainline(current_ply: usize, total_moves: usize, side_line_mode: bool) -> bool {
-    current_ply == total_moves || side_line_mode
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ReviewArrow, can_edit_mainline, keyboard_navigation_target, move_sound};
+    use super::move_sound;
     use crate::audio::SoundEvent;
     use chess::{Board, ChessMove, MoveGen, Piece, Square};
     use std::str::FromStr;
@@ -750,23 +734,6 @@ mod tests {
             })
             .expect("test move is legal");
         (board.make_move_new(mv), mv)
-    }
-
-    #[test]
-    fn keyboard_navigation_clamps_at_the_first_and_last_moves() {
-        assert_eq!(keyboard_navigation_target(0, 12, ReviewArrow::Left), 0);
-        assert_eq!(keyboard_navigation_target(0, 12, ReviewArrow::Right), 1);
-        assert_eq!(keyboard_navigation_target(8, 12, ReviewArrow::Up), 0);
-        assert_eq!(keyboard_navigation_target(8, 12, ReviewArrow::Down), 12);
-        assert_eq!(keyboard_navigation_target(12, 12, ReviewArrow::Right), 12);
-        assert_eq!(keyboard_navigation_target(12, 12, ReviewArrow::Left), 11);
-    }
-
-    #[test]
-    fn earlier_saved_positions_are_read_only_until_side_line_mode_is_enabled() {
-        assert!(!can_edit_mainline(4, 12, false));
-        assert!(can_edit_mainline(4, 12, true));
-        assert!(can_edit_mainline(12, 12, false));
     }
 
     #[test]

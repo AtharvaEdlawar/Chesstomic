@@ -287,20 +287,35 @@ impl ReviewApp {
     }
 
     fn commit_move(&mut self, chosen: ChessMove, cx: &mut Context<Self>) {
+        let parent = self.current_position_ref();
+        match parent {
+            crate::variations::PositionRef::Mainline(ply)
+                if matches_mainline_next(&self.game, ply, chosen) =>
+            {
+                self.navigate_to(ply + 1, cx);
+                return;
+            }
+            crate::variations::PositionRef::Variation(_) => {
+                if let Some(child) = self.variations.child_matching(parent, chosen) {
+                    self.navigate_to_variation(child, cx);
+                    return;
+                }
+            }
+            _ => {}
+        }
         let board = self.current_board();
         let previous_eval = self.current_eval();
         let previous_eval_label = self.current_eval_label();
-        let parent = self.current_position_ref();
         let next_board = board.make_move_new(chosen);
         audio::play(move_sound(board, chosen, next_board));
         let variation_id = self.variations.append(parent, chosen, next_board);
         self.active_variation = Some(variation_id);
-        self.side_line_mode = false;
+        if let Some((base_ply, _)) = self.variations.path_from_mainline(variation_id) {
+            self.current_ply = base_ply;
+        }
         self.eval_transition_from = previous_eval;
         self.eval_transition_label = previous_eval_label;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
-        self.pgn_path = None;
-        self.pgn_loaded = false;
         self.selected = None;
         self.drag_source = None;
         self.drag_start_position = None;
@@ -311,6 +326,9 @@ impl ReviewApp {
         if self.live_analysis_enabled {
             self.start_live_analysis(cx);
         }
+        self.arrows.clear();
+        self.arrow_start = None;
+        self.arrow_hover = None;
         cx.notify();
     }
 
@@ -413,6 +431,28 @@ impl ReviewApp {
             )
             .child(column)
             .into_any_element()
+    }
+}
+
+fn matches_mainline_next(game: &game::Game, ply: usize, chosen: ChessMove) -> bool {
+    game.moves.get(ply) == Some(&chosen)
+}
+
+#[cfg(test)]
+mod side_line_tests {
+    use super::matches_mainline_next;
+    use crate::game::Game;
+    use chess::{MoveGen, Square};
+
+    #[test]
+    fn replaying_the_real_next_game_move_is_recognized() {
+        let game = Game::parse_pgn("1. e4 e5 2. Nf3 Nc6").unwrap();
+        let real_move = game.moves[1];
+        assert!(matches_mainline_next(&game, 1, real_move));
+        let alternate = MoveGen::new_legal(&game.positions[1])
+            .find(|mv| mv.get_source() == Square::B8 && mv.get_dest() == Square::C6)
+            .unwrap();
+        assert!(!matches_mainline_next(&game, 1, alternate));
     }
 }
 

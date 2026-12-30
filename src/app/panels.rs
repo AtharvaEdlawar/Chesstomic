@@ -1,13 +1,480 @@
-use super::{ReviewApp, board::piece_token, move_label_icon, theme};
+use super::{ReviewApp, board::piece_token, move_label_icon, move_label_square_color, theme};
 use crate::{engine, game, move_labels::MoveLabel};
 use chess::{BoardStatus, Color, Piece};
 use gpui::{
-    Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, ease_in_out, px, relative, rgb,
+    Animation, AnimationExt, Bounds, Context, InteractiveElement, IntoElement, ParentElement,
+    PathBuilder, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div, ease_in_out,
+    point, px, relative, rgb, rgba,
 };
 use std::time::Duration;
 
+struct MoveListEntry {
+    id: String,
+    position_ref: crate::variations::PositionRef,
+    text: String,
+    move_number: String,
+    depth: usize,
+    delete_root: Option<usize>,
+}
+
 impl ReviewApp {
+    pub(super) fn summary_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (labels, _, _) = self.move_review_data();
+        let mut content = div()
+            .id("review-summary-content")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_3()
+            .py_3();
+
+        if !self.pgn_loaded {
+            content = content.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_4()
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Import a PGN to begin."),
+            );
+        } else {
+            content = content.child(self.summary_players());
+            if let Some((completed, total)) = self.analysis_progress {
+                content = content.child(self.summary_progress(completed, total));
+            } else if self.has_game_analysis {
+                content = content
+                    .child(self.evaluation_graph(&labels, cx))
+                    .child(self.summary_accuracy())
+                    .child(self.summary_categories(&labels));
+            } else {
+                content = content.child(self.analysis_button(cx));
+                if let Some(error) = &self.analysis_error {
+                    content = content.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(theme::ERROR_BG))
+                            .text_xs()
+                            .text_color(rgb(theme::ERROR_TEXT))
+                            .child(error.clone()),
+                    );
+                }
+            }
+        }
+
+        let mut panel = div()
+            .h_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(rgb(theme::CARD_BG))
+            .border_1()
+            .border_color(rgb(theme::CARD_BORDER))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child("Game Review"),
+            )
+            .child(content);
+
+        if self.pgn_loaded && self.has_game_analysis {
+            panel = panel.child(
+                div()
+                    .id("start-review-footer")
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .bg(rgb(theme::ROW_ALT))
+                    .child(
+                        self.action_button("Start Review", "start-review", cx, |app, cx| {
+                            app.review_mode = true;
+                            app.navigate_to(1.min(app.game.moves.len()), cx);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        panel
+    }
+
+    fn summary_players(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .gap_2()
+            .child(self.player_name_box("White", &self.game.white))
+            .child(self.player_name_box("Black", &self.game.black))
+    }
+
+    fn player_name_box(&self, side: &str, name: &str) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(theme::ROW_ALT))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(side.to_string()),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child(name.to_string()),
+            )
+    }
+
+    fn summary_progress(&self, completed: usize, total: usize) -> impl IntoElement {
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            completed as f32 / total as f32
+        };
+        div()
+            .px_3()
+            .py_3()
+            .rounded_md()
+            .bg(rgb(theme::ROW_ALT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child("Analyzing game")
+                    .child(format!("{completed}/{total}")),
+            )
+            .child(
+                div()
+                    .h(px(7.0))
+                    .w_full()
+                    .rounded_full()
+                    .bg(rgb(theme::SURFACE_MUTED))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(fraction))
+                            .rounded_full()
+                            .bg(rgb(theme::ACCENT)),
+                    ),
+            )
+    }
+
+    fn summary_accuracy(&self) -> impl IntoElement {
+        let Some(accuracy) = self.accuracy else {
+            return div().into_any_element();
+        };
+        div()
+            .flex()
+            .gap_2()
+            .child(self.accuracy_box("White", accuracy.white))
+            .child(self.accuracy_box("Black", accuracy.black))
+            .into_any_element()
+    }
+
+    fn accuracy_box(&self, side: &str, value: f64) -> impl IntoElement {
+        div()
+            .flex_1()
+            .px_3()
+            .py_3()
+            .rounded_md()
+            .bg(rgb(theme::SAGE_SOFT))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(format!("{side} accuracy")),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child(format!("{value:.1}%")),
+            )
+    }
+
+    fn summary_categories(&self, labels: &[Option<MoveLabel>]) -> impl IntoElement {
+        let mut rows = div().flex().flex_col();
+        for label in MoveLabel::ALL {
+            let (white, black) = self.category_counts(label, labels);
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(move_label_name(label)),
+                    )
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .text_right()
+                            .text_sm()
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(white.to_string()),
+                    )
+                    .child(move_label_icon(label, 16.0))
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .text_right()
+                            .text_sm()
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(black.to_string()),
+                    ),
+            );
+        }
+        rows
+    }
+
+    fn category_counts(&self, label: MoveLabel, labels: &[Option<MoveLabel>]) -> (usize, usize) {
+        let mut counts = [0usize; 2];
+        for (index, move_label) in labels.iter().enumerate() {
+            if *move_label != Some(label) {
+                continue;
+            }
+            counts[usize::from(self.game.positions[index].side_to_move() == Color::Black)] += 1;
+        }
+        (counts[0], counts[1])
+    }
+
+    fn evaluation_graph(
+        &self,
+        labels: &[Option<MoveLabel>],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let values = self
+            .analysis
+            .iter()
+            .map(|entry| entry.as_ref().map(engine::Analysis::white_advantage))
+            .collect::<Vec<_>>();
+        let points = values.clone();
+        let marks = labels
+            .iter()
+            .enumerate()
+            .filter_map(|(index, label)| {
+                matches!(
+                    label,
+                    Some(
+                        MoveLabel::Inaccuracy
+                            | MoveLabel::Mistake
+                            | MoveLabel::Miss
+                            | MoveLabel::Blunder
+                    )
+                )
+                .then_some((index + 1, label.map(move_label_square_color)))
+            })
+            .collect::<Vec<_>>();
+        let graph = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                paint_evaluation_graph(bounds, window, &points, &marks);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let mut hit_targets = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex();
+        for index in 0..values.len() {
+            hit_targets = hit_targets.child(
+                div()
+                    .id(format!("evaluation-position-{index}"))
+                    .flex_1()
+                    .h_full()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x2f5a4418)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.navigate_to(index.min(app.game.moves.len()), cx);
+                    })),
+            );
+        }
+
+        div()
+            .w_full()
+            .h(px(154.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child("White advantage"),
+            )
+            .child(
+                div()
+                    .id("evaluation-graph")
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .rounded_md()
+                    .bg(rgb(theme::ROW_ALT))
+                    .child(graph)
+                    .child(hit_targets),
+            )
+    }
+
+    pub(super) fn review_panel(
+        &self,
+        move_label: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.engine_panel(cx))
+            .child(self.moves_panel(move_label, cx))
+    }
+
+    fn move_list_entries(&self) -> Vec<MoveListEntry> {
+        fn append_branches(
+            app: &ReviewApp,
+            parent: crate::variations::PositionRef,
+            depth: usize,
+            initial_fullmove: usize,
+            starts_black: bool,
+            entries: &mut Vec<MoveListEntry>,
+        ) {
+            let parent_board = match parent {
+                crate::variations::PositionRef::Mainline(ply) => app.game.positions[ply],
+                crate::variations::PositionRef::Variation(id) => {
+                    let Some(node) = app.variations.node(id) else {
+                        return;
+                    };
+                    node.board
+                }
+            };
+            let parent_ply = match parent {
+                crate::variations::PositionRef::Mainline(ply) => ply,
+                crate::variations::PositionRef::Variation(id) => {
+                    let Some((root, path)) = app.variations.path_ids_from_mainline(id) else {
+                        return;
+                    };
+                    root + path.len()
+                }
+            };
+            for (id, mv) in app.variations.moves_from(parent) {
+                let absolute_ply = parent_ply + 1;
+                let move_number =
+                    initial_fullmove + (absolute_ply - 1 + usize::from(starts_black)) / 2;
+                let prefix = if parent_board.side_to_move() == Color::White {
+                    format!("{move_number}.")
+                } else {
+                    format!("{move_number}...")
+                };
+                entries.push(MoveListEntry {
+                    id: format!("v{id}"),
+                    position_ref: crate::variations::PositionRef::Variation(id),
+                    text: crate::game::san_for_move(&parent_board, mv),
+                    move_number: prefix,
+                    depth,
+                    delete_root: Some(id),
+                });
+                append_branches(
+                    app,
+                    crate::variations::PositionRef::Variation(id),
+                    depth + 1,
+                    initial_fullmove,
+                    starts_black,
+                    entries,
+                );
+            }
+        }
+
+        let initial_fullmove = self.game.positions[0]
+            .to_string()
+            .split_whitespace()
+            .nth(5)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        let starts_black = self.game.positions[0].side_to_move() == Color::Black;
+        let mut entries = Vec::new();
+        append_branches(
+            self,
+            crate::variations::PositionRef::Mainline(0),
+            1,
+            initial_fullmove,
+            starts_black,
+            &mut entries,
+        );
+        for (index, _) in self.game.moves.iter().enumerate() {
+            let absolute_ply = index + 1;
+            let move_number = initial_fullmove + (absolute_ply - 1 + usize::from(starts_black)) / 2;
+            let prefix = if self.game.positions[index].side_to_move() == Color::White {
+                format!("{move_number}.")
+            } else {
+                format!("{move_number}...")
+            };
+            entries.push(MoveListEntry {
+                id: format!("m{absolute_ply}"),
+                position_ref: crate::variations::PositionRef::Mainline(absolute_ply),
+                text: self.game.san_moves[index].clone(),
+                move_number: prefix,
+                depth: 0,
+                delete_root: None,
+            });
+            append_branches(
+                self,
+                crate::variations::PositionRef::Mainline(absolute_ply),
+                1,
+                initial_fullmove,
+                starts_black,
+                &mut entries,
+            );
+        }
+        entries
+    }
+
     fn analysis_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((label, disabled)) = analysis_button_state(
             self.pgn_loaded,
@@ -412,28 +879,8 @@ impl ReviewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (display_labels, suggestions, opening_summary) = self.move_review_data();
-        let (base_ply, line) = self.current_line();
         let is_variation = self.active_variation.is_some();
-
-        // Group plies into chess.com-style (fullmove_number, Option<white>, Option<black>) rows.
-        let mut rows: Vec<(
-            usize,
-            Option<(usize, crate::variations::PositionRef, chess::ChessMove)>,
-            Option<(usize, crate::variations::PositionRef, chess::ChessMove)>,
-        )> = Vec::new();
-        for (index, &(position_ref, mv)) in line.iter().enumerate() {
-            let ply_number = base_ply + index + 1;
-            let move_num = (ply_number + 1) / 2;
-            let is_white = ply_number % 2 == 1;
-            if is_white {
-                rows.push((move_num, Some((index, position_ref, mv)), None));
-            } else if let Some(last) = rows.last_mut().filter(|r| r.0 == move_num && r.2.is_none())
-            {
-                last.2 = Some((index, position_ref, mv));
-            } else {
-                rows.push((move_num, None, Some((index, position_ref, mv))));
-            }
-        }
+        let entries = self.move_list_entries();
 
         let mut list = div()
             .id("move-list")
@@ -443,16 +890,18 @@ impl ReviewApp {
             .flex()
             .flex_col();
 
-        for (row_idx, (move_num, white_entry, black_entry)) in rows.into_iter().enumerate() {
+        for (row_idx, entry) in entries.iter().enumerate() {
             let row_bg = if row_idx % 2 == 1 {
                 theme::ROW_ALT
             } else {
                 theme::CARD_BG
             };
             let mut row = div()
+                .id(format!("move-row-{}", row_idx))
                 .w_full()
                 .px_3()
                 .py(px(4.0))
+                .pl(px(12.0 + entry.depth as f32 * 16.0))
                 .flex()
                 .items_center()
                 .gap_1()
@@ -460,95 +909,88 @@ impl ReviewApp {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .w(px(30.0))
+                        .w(px(42.0))
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("{move_num}.")),
+                        .child(entry.move_number.clone()),
                 );
-
-            for entry in [white_entry, black_entry] {
-                if let Some((index, position_ref, mv)) = entry {
-                    let ply_number = base_ply + index + 1;
-                    let text = if is_variation {
-                        super::uci_move(&mv)
-                    } else {
-                        self.move_text(index)
-                    };
-                    let active = position_ref == self.current_position_ref();
-                    let label_icon = if is_variation {
-                        self.variations
-                            .node(match position_ref {
-                                crate::variations::PositionRef::Variation(id) => id,
-                                _ => usize::MAX,
-                            })
-                            .and_then(|node| node.analysis.as_ref())
-                            .and_then(|_| active.then_some(self.current_move_label()).flatten())
-                    } else {
-                        display_labels.get(index).copied().flatten()
-                    };
-                    let better_move = (!is_variation)
-                        .then(|| suggestions.get(index).and_then(Option::as_ref))
-                        .flatten();
-
-                    let mut cell_inner = div().flex().items_center().gap_1().min_w(px(0.0));
-                    if let Some(icon_label) = label_icon {
-                        cell_inner = cell_inner.child(move_label_icon(icon_label, 14.0));
+            let position_ref = entry.position_ref;
+            let active = position_ref == self.current_position_ref();
+            let mainline_index = match position_ref {
+                crate::variations::PositionRef::Mainline(ply) => ply.checked_sub(1),
+                crate::variations::PositionRef::Variation(_) => None,
+            };
+            let mut cell_inner = div().flex().items_center().gap_1().min_w(px(0.0));
+            if let Some(label) =
+                mainline_index.and_then(|index| display_labels.get(index).copied().flatten())
+            {
+                cell_inner = cell_inner.child(move_label_icon(label, 14.0));
+            }
+            cell_inner = cell_inner.child(div().truncate().child(entry.text.clone()));
+            let mut cell = div()
+                .id(format!("move-{}", entry.id))
+                .flex_1()
+                .min_w(px(0.0))
+                .px_2()
+                .py(px(3.0))
+                .rounded_sm()
+                .text_sm()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::SURFACE_MUTED)))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    match position_ref {
+                        crate::variations::PositionRef::Mainline(ply) => app.navigate_to(ply, cx),
+                        crate::variations::PositionRef::Variation(id) => {
+                            app.navigate_to_variation(id, cx)
+                        }
                     }
-                    cell_inner = cell_inner.child(div().truncate().child(text));
-
-                    let mut cell = div()
-                        .id(format!("move-{ply_number}-{index}"))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .px_2()
-                        .py(px(3.0))
+                    app.selected = None;
+                    cx.notify();
+                }))
+                .child(cell_inner);
+            if let Some(index) = mainline_index
+                && let Some(best) = suggestions.get(index).and_then(Option::as_ref)
+            {
+                cell = cell.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(theme::ENGINE_HINT))
+                        .child(best.clone()),
+                );
+            }
+            if active {
+                cell = cell
+                    .bg(rgb(theme::SAGE_SOFT))
+                    .font_weight(gpui::FontWeight::BOLD);
+            }
+            row = row.child(cell);
+            if let Some(delete_root) = entry.delete_root {
+                row = row.child(
+                    div()
+                        .id(format!("delete-line-{delete_root}"))
+                        .px_1()
                         .rounded_sm()
-                        .text_sm()
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
                         .hover(|style| style.bg(rgb(theme::SURFACE_MUTED)))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            match position_ref {
-                                crate::variations::PositionRef::Mainline(ply) => {
-                                    app.navigate_to(ply, cx)
-                                }
-                                crate::variations::PositionRef::Variation(id) => {
-                                    app.navigate_to_variation(id, cx)
-                                }
-                            }
-                            app.selected = None;
-                            cx.notify();
-                        }))
-                        .child(cell_inner);
-
-                    if let Some(best) = better_move {
-                        cell = cell.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(rgb(theme::ENGINE_HINT))
-                                .child(best.clone()),
-                        );
-                    }
-                    if active {
-                        cell = cell
-                            .bg(rgb(theme::SAGE_SOFT))
-                            .font_weight(gpui::FontWeight::BOLD);
-                    }
-                    row = row.child(cell);
-                } else {
-                    row = row.child(div().flex_1());
-                }
+                        .cursor_pointer()
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| app.delete_variation(delete_root, cx)),
+                        )
+                        .child("×"),
+                );
             }
             list = list.child(row);
         }
 
-        if line.is_empty() && !is_variation && self.game.moves.is_empty() {
+        if entries.is_empty() && !is_variation && self.game.moves.is_empty() {
             list = list.child(
                 div()
                     .px_4()
@@ -563,7 +1005,7 @@ impl ReviewApp {
         }
 
         let subtitle = if is_variation {
-            format!("Variation from move {}", (base_ply + 1) / 2)
+            format!("Variation from move {}", (self.current_ply + 1) / 2)
         } else {
             opening_summary.unwrap_or(move_label)
         };
@@ -610,10 +1052,10 @@ impl ReviewApp {
                     ),
             );
 
-        if !is_variation && self.pgn_loaded {
+        if !is_variation && self.pgn_loaded && !self.has_game_analysis {
             panel = panel.child(div().px_3().pt_2().child(self.analysis_button(cx)));
         }
-        if !self.notice.is_empty() {
+        if !self.notice.is_empty() && self.notice != "PGN loaded" {
             panel = panel.child(div().px_3().pt_2().child(self.feedback()));
         }
         if is_variation {
@@ -624,32 +1066,8 @@ impl ReviewApp {
                 |app, cx| app.back_to_game(cx),
             )));
         }
-        if !is_variation && self.current_ply < self.game.moves.len() {
-            let enabled = self.side_line_mode;
-            panel = panel.child(div().px_3().pt_2().child(self.action_button(
-                if enabled {
-                    "Cancel side line"
-                } else {
-                    "Explore side line"
-                },
-                "toggle-side-line",
-                cx,
-                move |app, cx| app.toggle_side_line_mode(!enabled, cx),
-            )));
-        }
         if self.game.has_result {
             panel = panel.child(self.accuracy_panel());
-        }
-        let choices = self.variations.moves_from(self.current_position_ref());
-        if !choices.is_empty() {
-            panel = panel.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgb(theme::CARD_DIVIDER))
-                    .child(self.variation_choices(cx)),
-            );
         }
         if !is_variation && self.has_game_analysis {
             panel = panel.child(
@@ -723,39 +1141,6 @@ impl ReviewApp {
             );
         }
         panel
-    }
-
-    fn variation_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let choices = self.variations.moves_from(self.current_position_ref());
-        if choices.is_empty() {
-            return div().into_any_element();
-        }
-        let mut row = div().flex().flex_wrap().items_center().gap_2();
-        row = row.child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child("Side lines:"),
-        );
-        for (id, mv) in choices {
-            let text = super::uci_move(&mv);
-            row = row.child(
-                div()
-                    .id(format!("variation-choice-{id}"))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::SURFACE_MUTED))
-                    .hover(|style| style.bg(rgb(theme::SURFACE_HOVER)))
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.navigate_to_variation(id, cx);
-                    }))
-                    .child(text),
-            );
-        }
-        row.into_any_element()
     }
 
     fn move_label_counts(&self, labels: &[Option<MoveLabel>]) -> impl IntoElement {
@@ -1117,7 +1502,10 @@ impl ReviewApp {
                         app.step_next(cx);
                         return;
                     }
-                    "last" => app.game.moves.len(),
+                    "last" => {
+                        app.step_to_line_end(cx);
+                        return;
+                    }
                     _ => app.current_ply,
                 };
                 app.navigate_to(next_ply, cx);
@@ -1220,7 +1608,7 @@ fn analysis_button_state(
     } else if let Some((completed, total)) = progress {
         Some((format!("Analyzing {completed}/{total}"), true))
     } else if analyzed {
-        Some(("Analyzed ✓".into(), true))
+        None
     } else if failed {
         Some(("Retry analysis".into(), false))
     } else {
@@ -1243,14 +1631,97 @@ mod analysis_button_tests {
             analysis_button_state(true, Some((12, 60)), false, false),
             Some(("Analyzing 12/60".into(), true))
         );
-        assert_eq!(
-            analysis_button_state(true, None, true, false),
-            Some(("Analyzed ✓".into(), true))
-        );
+        assert_eq!(analysis_button_state(true, None, true, false), None);
         assert_eq!(
             analysis_button_state(true, None, false, true),
             Some(("Retry analysis".into(), false))
         );
+    }
+}
+
+fn paint_evaluation_graph(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    values: &[Option<f32>],
+    marks: &[(usize, Option<u32>)],
+) {
+    if values.is_empty() {
+        return;
+    }
+    let left = bounds.origin.x.as_f32() + 7.0;
+    let top = bounds.origin.y.as_f32() + 7.0;
+    let width = (bounds.size.width.as_f32() - 14.0).max(1.0);
+    let height = (bounds.size.height.as_f32() - 14.0).max(1.0);
+    let x_at = |index: usize| {
+        left + if values.len() <= 1 {
+            width / 2.0
+        } else {
+            width * index as f32 / (values.len() - 1) as f32
+        }
+    };
+    let y_at = |advantage: f32| top + height * (1.0 - advantage.clamp(0.0, 1.0));
+
+    let center_y = y_at(0.5);
+    let mut baseline = PathBuilder::stroke(px(1.0));
+    baseline.move_to(point(px(left), px(center_y)));
+    baseline.line_to(point(px(left + width), px(center_y)));
+    if let Ok(path) = baseline.build() {
+        window.paint_path(path, rgba(0x6c7f7266));
+    }
+
+    let mut line = PathBuilder::stroke(px(2.5));
+    let mut drawing = false;
+    for (index, value) in values.iter().enumerate() {
+        if let Some(value) = value {
+            let point = point(px(x_at(index)), px(y_at(*value)));
+            if drawing {
+                line.line_to(point);
+            } else {
+                line.move_to(point);
+                drawing = true;
+            }
+        } else {
+            drawing = false;
+        }
+    }
+    if let Ok(path) = line.build() {
+        window.paint_path(path, rgba(0x2f5a44ee));
+    }
+
+    for &(index, color) in marks {
+        let Some(color) = color else { continue };
+        let Some(Some(value)) = values.get(index) else {
+            continue;
+        };
+        let center_x = x_at(index);
+        let center_y = y_at(*value);
+        let vertices = (0..12)
+            .map(|step| {
+                let angle = std::f32::consts::TAU * step as f32 / 12.0;
+                point(
+                    px(center_x + angle.cos() * 4.5),
+                    px(center_y + angle.sin() * 4.5),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut dot = PathBuilder::fill();
+        dot.add_polygon(&vertices, true);
+        if let Ok(path) = dot.build() {
+            window.paint_path(path, rgba(color << 8 | 0xff));
+        }
+    }
+}
+
+fn move_label_name(label: MoveLabel) -> &'static str {
+    match label {
+        MoveLabel::Book => "Book",
+        MoveLabel::Best => "Best",
+        MoveLabel::Excellent => "Excellent",
+        MoveLabel::Good => "Good",
+        MoveLabel::Inaccuracy => "Inaccuracy",
+        MoveLabel::Mistake => "Mistake",
+        MoveLabel::Miss => "Miss",
+        MoveLabel::Blunder => "Blunder",
     }
 }
 
