@@ -1028,6 +1028,7 @@ impl ReviewApp {
         let mut panel = div()
             .flex_1()
             .min_h(px(0.0))
+            .max_h(relative(0.46))
             .flex()
             .flex_col()
             .rounded_lg()
@@ -1052,6 +1053,28 @@ impl ReviewApp {
                             .gap_2()
                             .child(
                                 div()
+                                    .id("back-to-summary")
+                                    .flex_shrink_0()
+                                    .w(px(30.0))
+                                    .h(px(28.0))
+                                    .rounded_md()
+                                    .bg(rgb(theme::SURFACE_MUTED))
+                                    .hover(|style| style.bg(rgb(theme::SURFACE_HOVER)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.review_mode = false;
+                                        cx.notify();
+                                    }))
+                                    .child("←"),
+                            )
+                            .child(
+                                div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
@@ -1067,16 +1090,6 @@ impl ReviewApp {
                     ),
             );
 
-        panel = panel.child(div().px_3().pt_2().child(self.action_button(
-            "Summary",
-            "show-summary",
-            cx,
-            |app, cx| {
-                app.review_mode = false;
-                cx.notify();
-            },
-        )));
-
         if !is_variation && self.pgn_loaded && !self.has_game_analysis {
             panel = panel.child(div().px_3().pt_2().child(self.analysis_button(cx)));
         }
@@ -1091,20 +1104,6 @@ impl ReviewApp {
                 |app, cx| app.back_to_game(cx),
             )));
         }
-        if self.game.has_result {
-            panel = panel.child(self.accuracy_panel());
-        }
-        if !is_variation && self.has_game_analysis {
-            panel = panel.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgb(theme::CARD_DIVIDER))
-                    .child(self.move_label_counts(&display_labels)),
-            );
-        }
-
         panel.child(list).child(
             div()
                 .px_3()
@@ -1119,98 +1118,6 @@ impl ReviewApp {
                 .child(self.control_button(">", "next", cx))
                 .child(self.control_button(">|", "last", cx)),
         )
-    }
-
-    fn accuracy_panel(&self) -> impl IntoElement {
-        let mut panel = div()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(theme::CARD_DIVIDER))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("Accuracy"),
-            );
-        let detail = if let Some(accuracy) = self.accuracy {
-            panel = panel.child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(accuracy_player(&self.game.white, accuracy.white))
-                    .child(accuracy_player(&self.game.black, accuracy.black)),
-            );
-            String::new()
-        } else if self.active_analysis_run_id.is_some() {
-            format!(
-                "Calculating at depth {}…",
-                self.accuracy_depth.unwrap_or(12)
-            )
-        } else if let Some(error) = &self.analysis_error {
-            format!("Could not calculate: {error}")
-        } else {
-            "Choose Analyze game to calculate both scores".into()
-        };
-        if !detail.is_empty() {
-            panel = panel.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child(detail),
-            );
-        }
-        panel
-    }
-
-    fn move_label_counts(&self, labels: &[Option<MoveLabel>]) -> impl IntoElement {
-        let mut rows = div().flex().flex_col().gap_1();
-        for side in [Color::White, Color::Black] {
-            let player_name = if side == Color::White {
-                &self.game.white
-            } else {
-                &self.game.black
-            };
-            let mut row = div().flex().items_center().gap_2();
-            row = row.child(
-                div()
-                    .w(px(54.0))
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .truncate()
-                    .child(player_name.clone()),
-            );
-            for label in MoveLabel::ALL {
-                let count = labels
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, move_label)| {
-                        self.game.positions[*index].side_to_move() == side
-                            && move_label.is_some_and(|move_label| move_label == label)
-                    })
-                    .count();
-                row = row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(move_label_icon(label, 13.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(count.to_string()),
-                        ),
-                );
-            }
-            rows = rows.child(row);
-        }
-        rows
     }
 
     fn feedback(&self) -> impl IntoElement {
@@ -1748,31 +1655,6 @@ fn move_label_name(label: MoveLabel) -> &'static str {
         MoveLabel::Miss => "Miss",
         MoveLabel::Blunder => "Blunder",
     }
-}
-
-fn accuracy_player(name: &str, percentage: f64) -> impl IntoElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            div()
-                .min_w(px(0.0))
-                .truncate()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_PRIMARY))
-                .child(name.to_string()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(rgb(theme::ACCENT))
-                .child(format!("{percentage:.0}%")),
-        )
 }
 
 fn eval_label_top(white_advantage: f32, bar_height: f32) -> f32 {
