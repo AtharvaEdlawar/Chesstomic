@@ -167,7 +167,7 @@ impl ReviewApp {
     }
 
     fn click_square(&mut self, square: Square, cx: &mut Context<Self>) {
-        if self.current_board().status() != BoardStatus::Ongoing {
+        if !self.can_make_move() || self.current_board().status() != BoardStatus::Ongoing {
             return;
         }
         let board = self.current_board();
@@ -197,7 +197,7 @@ impl ReviewApp {
         self.arrows.clear();
         self.arrow_start = None;
         self.arrow_hover = None;
-        if self.current_board().status() != BoardStatus::Ongoing {
+        if !self.can_make_move() || self.current_board().status() != BoardStatus::Ongoing {
             if cleared_arrows {
                 cx.notify();
             }
@@ -220,7 +220,7 @@ impl ReviewApp {
         };
         self.drag_start_position = None;
         self.drag_position = None;
-        if source == destination {
+        if source == destination || !self.can_make_move() {
             cx.notify();
             return;
         }
@@ -256,6 +256,9 @@ impl ReviewApp {
     }
 
     fn move_piece(&mut self, source: Square, destination: Square, cx: &mut Context<Self>) -> bool {
+        if !self.can_make_move() {
+            return false;
+        }
         let board = self.current_board();
         let Some(chosen) = MoveGen::new_legal(&board)
             .find(|mv| mv.get_source() == source && mv.get_dest() == destination)
@@ -292,6 +295,7 @@ impl ReviewApp {
         audio::play(move_sound(board, chosen, next_board));
         let variation_id = self.variations.append(parent, chosen, next_board);
         self.active_variation = Some(variation_id);
+        self.side_line_mode = false;
         self.eval_transition_from = previous_eval;
         self.eval_transition_label = previous_eval_label;
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);

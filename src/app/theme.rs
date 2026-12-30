@@ -12,6 +12,8 @@ pub(super) const SIDEBAR_MUTED: u32 = 0xaec0b3;
 pub(super) const CANVAS_BG: u32 = 0xf4efe4;
 pub(super) const CARD_BG: u32 = 0xfbf8f1;
 pub(super) const CARD_BORDER: u32 = 0xd9d2c3;
+pub(super) const CARD_DIVIDER: u32 = 0xe7e0d2;
+pub(super) const ROW_ALT: u32 = 0xf2ece0;
 pub(super) const SURFACE_MUTED: u32 = 0xe8e1d2;
 pub(super) const SURFACE_HOVER: u32 = 0xdad2c0;
 

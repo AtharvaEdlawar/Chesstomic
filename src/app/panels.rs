@@ -3,7 +3,7 @@ use crate::{engine, game, move_labels::MoveLabel};
 use chess::{BoardStatus, Color, Piece};
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, ease_in_out, px, rgb,
+    StatefulInteractiveElement, Styled, div, ease_in_out, px, relative, rgb,
 };
 use std::time::Duration;
 
@@ -115,24 +115,18 @@ impl ReviewApp {
                         )
                         .into_any_element()
                     } else {
-                        self.sidebar_button(
-                            "Analyze game",
-                            "analyze-game",
-                            false,
-                            cx,
-                            |app, cx| app.analyze_game(cx),
-                        )
+                        self.sidebar_button("Analyze game", "analyze-game", false, cx, |app, cx| {
+                            app.analyze_game(cx)
+                        })
                         .into_any_element()
                     })
-                    .child(
-                        self.sidebar_button(
-                            "Choose engine",
-                            "choose-engine",
-                            false,
-                            cx,
-                            |app, cx| app.choose_engine(cx),
-                        ),
-                    ),
+                    .child(self.sidebar_button(
+                        "Choose engine",
+                        "choose-engine",
+                        false,
+                        cx,
+                        |app, cx| app.choose_engine(cx),
+                    )),
             );
 
         sidebar = sidebar.child(top);
@@ -381,158 +375,317 @@ impl ReviewApp {
     pub(super) fn moves_panel(
         &self,
         move_label: String,
-        move_list_max_height: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (display_labels, suggestions, opening_summary) = self.move_review_data();
         let (base_ply, line) = self.current_line();
         let is_variation = self.active_variation.is_some();
+
+        // Group plies into chess.com-style (fullmove_number, Option<white>, Option<black>) rows.
+        let mut rows: Vec<(
+            usize,
+            Option<(usize, crate::variations::PositionRef, chess::ChessMove)>,
+            Option<(usize, crate::variations::PositionRef, chess::ChessMove)>,
+        )> = Vec::new();
+        for (index, &(position_ref, mv)) in line.iter().enumerate() {
+            let ply_number = base_ply + index + 1;
+            let move_num = (ply_number + 1) / 2;
+            let is_white = ply_number % 2 == 1;
+            if is_white {
+                rows.push((move_num, Some((index, position_ref, mv)), None));
+            } else if let Some(last) = rows.last_mut().filter(|r| r.0 == move_num && r.2.is_none())
+            {
+                last.2 = Some((index, position_ref, mv));
+            } else {
+                rows.push((move_num, None, Some((index, position_ref, mv))));
+            }
+        }
+
         let mut list = div()
             .id("move-list")
-            .max_h(px(move_list_max_height))
+            .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .flex()
-            .flex_wrap()
-            .gap_2();
-        for (index, (position_ref, mv)) in line.iter().enumerate() {
-            let position_ref = *position_ref;
-            let mv = *mv;
-            let ply_number = base_ply + index + 1;
-            if ply_number % 2 == 1 {
-                list = list.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("{}.", (ply_number + 1) / 2)),
-                );
-            }
-            let label = if is_variation {
-                super::uci_move(&mv)
+            .flex_col();
+
+        for (row_idx, (move_num, white_entry, black_entry)) in rows.into_iter().enumerate() {
+            let row_bg = if row_idx % 2 == 1 {
+                theme::ROW_ALT
             } else {
-                self.move_text(index)
+                theme::CARD_BG
             };
-            let active = position_ref == self.current_position_ref();
-            let move_label = if is_variation {
-                self.variations
-                    .node(match position_ref {
-                        crate::variations::PositionRef::Variation(id) => id,
-                        _ => usize::MAX,
-                    })
-                    .and_then(|node| node.analysis.as_ref())
-                    .and_then(|_| active.then_some(self.current_move_label()).flatten())
-            } else {
-                display_labels.get(index).copied().flatten()
-            };
-            let mut move_contents = div().flex().items_center().gap_1();
-            if let Some(move_label) = move_label {
-                move_contents = move_contents.child(move_label_icon(move_label, 16.0));
-            }
-            move_contents = move_contents.child(label);
-            let mut tile = div()
-                .id(format!("move-{ply_number}-{index}"))
-                .px_2()
-                .rounded_sm()
-                .text_sm()
-                .text_color(rgb(theme::TEXT_PRIMARY))
+            let mut row = div()
+                .w_full()
+                .px_3()
+                .py(px(4.0))
                 .flex()
-                .flex_col()
-                .items_start()
+                .items_center()
                 .gap_1()
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::SURFACE_MUTED)))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    match position_ref {
-                        crate::variations::PositionRef::Mainline(ply) => app.navigate_to(ply, cx),
-                        crate::variations::PositionRef::Variation(id) => {
-                            app.navigate_to_variation(id, cx)
-                        }
-                    }
-                    app.selected = None;
-                    cx.notify();
-                }))
-                .child(move_contents);
-            if let Some(better_move) = (!is_variation)
-                .then(|| suggestions.get(index).and_then(Option::as_ref))
-                .flatten()
-            {
-                tile = tile.child(
+                .bg(rgb(row_bg))
+                .child(
                     div()
+                        .flex_shrink_0()
+                        .w(px(30.0))
                         .text_xs()
-                        .text_color(rgb(theme::ENGINE_HINT))
-                        .child(format!("Engine: {better_move}")),
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(format!("{move_num}.")),
                 );
+
+            for entry in [white_entry, black_entry] {
+                if let Some((index, position_ref, mv)) = entry {
+                    let ply_number = base_ply + index + 1;
+                    let text = if is_variation {
+                        super::uci_move(&mv)
+                    } else {
+                        self.move_text(index)
+                    };
+                    let active = position_ref == self.current_position_ref();
+                    let label_icon = if is_variation {
+                        self.variations
+                            .node(match position_ref {
+                                crate::variations::PositionRef::Variation(id) => id,
+                                _ => usize::MAX,
+                            })
+                            .and_then(|node| node.analysis.as_ref())
+                            .and_then(|_| active.then_some(self.current_move_label()).flatten())
+                    } else {
+                        display_labels.get(index).copied().flatten()
+                    };
+                    let better_move = (!is_variation)
+                        .then(|| suggestions.get(index).and_then(Option::as_ref))
+                        .flatten();
+
+                    let mut cell_inner = div().flex().items_center().gap_1().min_w(px(0.0));
+                    if let Some(icon_label) = label_icon {
+                        cell_inner = cell_inner.child(move_label_icon(icon_label, 14.0));
+                    }
+                    cell_inner = cell_inner.child(div().truncate().child(text));
+
+                    let mut cell = div()
+                        .id(format!("move-{ply_number}-{index}"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded_sm()
+                        .text_sm()
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::SURFACE_MUTED)))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            match position_ref {
+                                crate::variations::PositionRef::Mainline(ply) => {
+                                    app.navigate_to(ply, cx)
+                                }
+                                crate::variations::PositionRef::Variation(id) => {
+                                    app.navigate_to_variation(id, cx)
+                                }
+                            }
+                            app.selected = None;
+                            cx.notify();
+                        }))
+                        .child(cell_inner);
+
+                    if let Some(best) = better_move {
+                        cell = cell.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgb(theme::ENGINE_HINT))
+                                .child(best.clone()),
+                        );
+                    }
+                    if active {
+                        cell = cell
+                            .bg(rgb(theme::SAGE_SOFT))
+                            .font_weight(gpui::FontWeight::BOLD);
+                    }
+                    row = row.child(cell);
+                } else {
+                    row = row.child(div().flex_1());
+                }
             }
-            list = list.child(if active {
-                tile.bg(rgb(theme::SAGE_SOFT))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-            } else {
-                tile
-            });
+            list = list.child(row);
         }
+
         if line.is_empty() && !is_variation && self.game.moves.is_empty() {
             list = list.child(
                 div()
+                    .px_4()
+                    .py_6()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_sm()
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Open a PGN file to load its moves."),
+                    .child("Open or paste a PGN to review."),
             );
         }
+
+        let subtitle = if is_variation {
+            format!("Variation from move {}", (base_ply + 1) / 2)
+        } else {
+            opening_summary.unwrap_or(move_label)
+        };
+
         let mut panel = div()
+            .flex_1()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .rounded_lg()
+            .overflow_hidden()
             .bg(rgb(theme::CARD_BG))
             .border_1()
             .border_color(rgb(theme::CARD_BORDER))
             .child(
                 div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child("Moves"),
-            )
-            .child(
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Moves"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::ACCENT))
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            );
+
+        if !self.notice.is_empty() {
+            panel = panel.child(div().px_3().pt_2().child(self.feedback()));
+        }
+        if is_variation {
+            panel = panel.child(div().px_3().pt_2().child(self.action_button(
+                "Back to game",
+                "back-to-game",
+                cx,
+                |app, cx| app.back_to_game(cx),
+            )));
+        }
+        if !is_variation && self.current_ply < self.game.moves.len() {
+            let enabled = self.side_line_mode;
+            panel = panel.child(div().px_3().pt_2().child(self.action_button(
+                if enabled {
+                    "Cancel side line"
+                } else {
+                    "Explore side line"
+                },
+                "toggle-side-line",
+                cx,
+                move |app, cx| app.toggle_side_line_mode(!enabled, cx),
+            )));
+        }
+        if self.game.has_result {
+            panel = panel.child(self.accuracy_panel());
+        }
+        let choices = self.variations.moves_from(self.current_position_ref());
+        if !choices.is_empty() {
+            panel = panel.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(move_label),
-            )
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .child(self.variation_choices(cx)),
+            );
+        }
+        if !is_variation && self.has_game_analysis {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .child(self.move_label_counts(&display_labels)),
+            );
+        }
+
+        panel.child(list).child(
+            div()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(theme::CARD_DIVIDER))
+                .bg(rgb(theme::ROW_ALT))
+                .flex()
+                .gap_2()
+                .child(self.control_button("|<", "first", cx))
+                .child(self.control_button("<", "previous", cx))
+                .child(self.control_button(">", "next", cx))
+                .child(self.control_button(">|", "last", cx)),
+        )
+    }
+
+    fn accuracy_panel(&self) -> impl IntoElement {
+        let mut panel = div()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(theme::CARD_DIVIDER))
+            .flex()
+            .flex_col()
+            .gap_1()
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::ACCENT))
-                    .child(if is_variation {
-                        format!("Variation from move {}", (base_ply + 1) / 2)
-                    } else {
-                        opening_summary.unwrap_or_default()
-                    }),
-            )
-            .child(self.feedback());
-        if !is_variation {
-            panel = panel.child(self.move_label_counts(&display_labels));
-        }
-        panel
-            .child(
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child("Accuracy"),
+            );
+        let detail = if let Some(accuracy) = self.accuracy {
+            panel = panel.child(
                 div()
                     .flex()
+                    .justify_between()
                     .gap_2()
-                    .child(self.control_button("|<", "first", cx))
-                    .child(self.control_button("<", "previous", cx))
-                    .child(self.control_button(">", "next", cx))
-                    .child(self.control_button(">|", "last", cx)),
+                    .child(accuracy_player(&self.game.white, accuracy.white))
+                    .child(accuracy_player(&self.game.black, accuracy.black)),
+            );
+            String::new()
+        } else if self.active_analysis_run_id.is_some() {
+            format!(
+                "Calculating at depth {}…",
+                self.accuracy_depth.unwrap_or(12)
             )
-            .child(if is_variation {
-                self.action_button("Back to game", "back-to-game", cx, |app, cx| {
-                    app.back_to_game(cx)
-                })
-                .into_any_element()
-            } else {
-                div().into_any_element()
-            })
-            .child(self.variation_choices(cx))
-            .child(list)
+        } else if let Some(error) = &self.analysis_error {
+            format!("Could not calculate: {error}")
+        } else {
+            "Choose Analyze game to calculate both scores".into()
+        };
+        if !detail.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(detail),
+            );
+        }
+        panel
     }
 
     fn variation_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -640,101 +793,260 @@ impl ReviewApp {
             .shows_analysis()
             .then(|| self.current_analysis())
             .flatten();
-        let analysis_text = if board.status() == BoardStatus::Checkmate {
-            let winner = match !board.side_to_move() {
-                Color::White => &self.game.white,
-                Color::Black => &self.game.black,
-            };
-            format!("Checkmate · {winner} wins")
-        } else if board.status() == BoardStatus::Stalemate {
-            "Stalemate · draw".into()
-        } else if let Some(error) = &self.live_analysis_error {
-            error.clone()
-        } else if self.active_live_run_id.is_some() {
-            "Analyzing current position…".into()
-        } else if let Some(error) = &self.analysis_error {
-            error.clone()
-        } else if let Some((completed, total)) = self.analysis_progress {
-            format!("Analyzing game: {completed} / {total} positions")
-        } else if let Some(result) = current {
-            if result.terminal.is_some() {
-                result.score_label()
-            } else if result.depth >= 100 {
-                format!("Mate line | {}", result.score_label())
+
+        let (header_score, header_white_favored, header_meta) =
+            if board.status() == BoardStatus::Checkmate {
+                let white_won = board.side_to_move() == Color::Black;
+                let winner = if white_won {
+                    &self.game.white
+                } else {
+                    &self.game.black
+                };
+                (
+                    if white_won { "1-0" } else { "0-1" }.to_string(),
+                    white_won,
+                    format!("Checkmate · {winner}"),
+                )
+            } else if board.status() == BoardStatus::Stalemate {
+                ("½-½".to_string(), true, "Stalemate".to_string())
+            } else if let Some(error) = &self.live_analysis_error {
+                ("--".to_string(), true, error.clone())
+            } else if self.active_live_run_id.is_some() {
+                ("--".to_string(), true, "Analyzing…".to_string())
+            } else if let Some(error) = &self.analysis_error {
+                ("--".to_string(), true, error.clone())
+            } else if let Some((completed, total)) = self.analysis_progress {
+                (
+                    "--".to_string(),
+                    true,
+                    format!("Analyzing {completed}/{total}"),
+                )
+            } else if let Some(result) = current {
+                let meta = if result.terminal.is_some() {
+                    "Game over".to_string()
+                } else if result.depth >= 100 {
+                    "Mate".to_string()
+                } else {
+                    format!("depth {}", result.depth)
+                };
+                (result.score_label(), result.white_advantage() >= 0.5, meta)
+            } else if self.has_game_analysis {
+                ("--".to_string(), true, "Not in saved review".to_string())
             } else {
-                format!("Depth {} | {}", result.depth, result.score_label())
-            }
-        } else if self.has_game_analysis {
-            "This position is not in the saved analysis.".into()
+                ("--".to_string(), true, "Engine off".to_string())
+            };
+
+        let header_badge_bg = if header_white_favored {
+            theme::EVAL_WHITE
         } else {
-            "Analyze the whole game once. Results are cached while you review.".into()
+            theme::EVAL_BLACK
         };
-        let candidates = if board.status() != BoardStatus::Ongoing {
-            "Terminal position: no legal moves to suggest.".into()
+        let header_badge_fg = if header_white_favored {
+            theme::TEXT_PRIMARY
         } else {
-            current
-                .map(|result| {
-                    result
-                        .candidates
-                        .iter()
-                        .map(|candidate| {
-                            let pv_preview = candidate
-                                .principal_variation
-                                .split_whitespace()
-                                .take(5)
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            format!(
-                                "{}.  {}   {}\n    {}",
-                                candidate.rank,
-                                candidate.best_move,
-                                candidate.score_label(),
-                                pv_preview
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_else(|| match current {
-                    Some(result) if result.terminal.is_some() => {
-                        "Terminal position: no legal moves to suggest.".into()
+            theme::EVAL_WHITE
+        };
+
+        let mut lines = div().flex().flex_col();
+        if board.status() == BoardStatus::Ongoing {
+            if let Some(result) = current.filter(|r| !r.candidates.is_empty()) {
+                for (row_idx, candidate) in result.candidates.iter().take(3).enumerate() {
+                    let white_favored = candidate.white_mate_in.map_or_else(
+                        || candidate.white_score_cp.unwrap_or(0) >= 0,
+                        |mate| mate > 0,
+                    );
+                    let badge_bg = if white_favored {
+                        theme::EVAL_WHITE
+                    } else {
+                        theme::EVAL_BLACK
+                    };
+                    let badge_fg = if white_favored {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::EVAL_WHITE
+                    };
+                    let mut tokens = candidate.principal_variation.split_whitespace().take(6);
+                    let first_move = tokens
+                        .next()
+                        .unwrap_or(candidate.best_move.as_str())
+                        .to_string();
+                    let rest_moves = tokens.collect::<Vec<_>>().join(" ");
+
+                    let mut line_row = div()
+                        .px_3()
+                        .py(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .hover(|style| style.bg(rgb(theme::ROW_ALT)));
+                    if row_idx > 0 {
+                        line_row = line_row.border_t_1().border_color(rgb(theme::CARD_DIVIDER));
                     }
-                    Some(_) => "Stockfish did not return a candidate line.".into(),
-                    None => "Up to three candidate moves will appear here.".into(),
-                })
-        };
+                    line_row = line_row
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(18.0))
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!("{}.", candidate.rank)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(46.0))
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(theme::CARD_BORDER))
+                                .bg(rgb(badge_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(badge_fg))
+                                .child(candidate.score_label()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(first_move),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(rest_moves),
+                                ),
+                        );
+                    lines = lines.child(line_row);
+                }
+            }
+        }
+
         div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .rounded_lg()
+            .overflow_hidden()
             .bg(rgb(theme::CARD_BG))
             .border_1()
             .border_color(rgb(theme::CARD_BORDER))
             .child(
                 div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child("Engine analysis"),
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(theme::ROW_ALT))
+                    .border_b_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .min_w(px(46.0))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(theme::CARD_BORDER))
+                                    .bg(rgb(header_badge_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(header_badge_fg))
+                                    .child(header_score),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .truncate()
+                                    .child(header_meta),
+                            ),
+                    )
+                    .child(self.search_limit_controls(cx)),
             )
+            .child(self.analysis_loader())
+            .child(lines)
+    }
+
+    fn analysis_loader(&self) -> impl IntoElement {
+        let Some((completed, total)) = self.analysis_progress else {
+            return div().into_any_element();
+        };
+        let progress = if total == 0 {
+            0.0
+        } else {
+            completed as f32 / total as f32
+        };
+        let percentage = (progress * 100.0).round() as u32;
+        let status = if self.accuracy_depth.is_some() {
+            format!(
+                "Calculating game accuracy · depth {}",
+                self.accuracy_depth.unwrap_or(12)
+            )
+        } else {
+            "Analyzing game".to_string()
+        };
+        div()
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(theme::CARD_DIVIDER))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(analysis_text),
-            )
-            .child(
-                div()
+                    .flex()
+                    .justify_between()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(candidates),
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(status)
+                    .child(format!("{percentage}% · {completed}/{total}")),
             )
-            .child(self.search_limit_controls(cx))
-            .child(div().text_xs().text_color(rgb(theme::TEXT_MUTED)).child(
-                "Shows up to three Stockfish lines. Time and depth limits are per position.",
-            ))
+            .child(
+                div()
+                    .h(px(5.0))
+                    .w_full()
+                    .rounded_full()
+                    .bg(rgb(theme::SURFACE_MUTED))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(rgb(theme::ACCENT)),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn control_button(
@@ -749,10 +1061,12 @@ impl ReviewApp {
             .flex()
             .justify_center()
             .px_2()
-            .py_2()
+            .py(px(6.0))
             .rounded_md()
             .bg(rgb(theme::SURFACE_MUTED))
             .hover(|style| style.bg(rgb(theme::SURFACE_HOVER)))
+            .text_sm()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(theme::TEXT_PRIMARY))
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
@@ -777,46 +1091,28 @@ impl ReviewApp {
     }
 
     fn search_limit_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_time, value_label) = match self.search_limit {
-            engine::SearchLimit::MoveTime(ms) => (true, format!("{ms} ms per position")),
-            engine::SearchLimit::Depth(depth) => (false, format!("Depth {depth}")),
+        let value_label = match self.search_limit {
+            engine::SearchLimit::MoveTime(ms) => format!("{ms}ms"),
+            engine::SearchLimit::Depth(depth) => format!("d{depth}"),
         };
         div()
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap_2()
+            .items_center()
+            .gap_1()
+            .child(self.search_mode_button("T", true, cx))
+            .child(self.search_mode_button("D", false, cx))
+            .child(self.search_limit_step_button("-", -1, cx))
             .child(
                 div()
+                    .w(px(38.0))
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.search_mode_button("Time", true, cx))
-                    .child(self.search_mode_button("Depth", false, cx)),
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(value_label),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(value_label),
-                    )
-                    .child(self.search_limit_step_button("-", -1, cx))
-                    .child(self.search_limit_step_button("+", 1, cx))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(if is_time {
-                                "100-5000 ms"
-                            } else {
-                                "Depth 4-24"
-                            }),
-                    ),
-            )
+            .child(self.search_limit_step_button("+", 1, cx))
     }
 
     fn search_mode_button(
@@ -828,9 +1124,10 @@ impl ReviewApp {
         let active = matches!(self.search_limit, engine::SearchLimit::MoveTime(_)) == time_mode;
         let element = div()
             .id(format!("search-mode-{label}"))
-            .px_2()
-            .py_1()
-            .rounded_md()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded_sm()
+            .text_xs()
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 let limit = if time_mode {
@@ -862,9 +1159,10 @@ impl ReviewApp {
     ) -> impl IntoElement {
         div()
             .id(format!("search-limit-{label}"))
-            .px_3()
-            .py_1()
-            .rounded_md()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded_sm()
+            .text_xs()
             .bg(rgb(theme::SURFACE_MUTED))
             .hover(|style| style.bg(rgb(theme::SURFACE_HOVER)))
             .text_color(rgb(theme::TEXT_PRIMARY))
@@ -872,6 +1170,31 @@ impl ReviewApp {
             .on_click(cx.listener(move |app, _, _, cx| app.adjust_search_limit(delta, cx)))
             .child(label)
     }
+}
+
+fn accuracy_player(name: &str, percentage: f64) -> impl IntoElement {
+    div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .min_w(px(0.0))
+                .truncate()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(theme::ACCENT))
+                .child(format!("{percentage:.0}%")),
+        )
 }
 
 fn eval_label_top(white_advantage: f32, bar_height: f32) -> f32 {

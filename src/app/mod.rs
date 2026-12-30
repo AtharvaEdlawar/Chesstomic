@@ -14,9 +14,10 @@ use crate::{
 };
 use chess::{BoardStatus, ChessMove, Color, Piece, Square};
 use gpui::{
-    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    ParentElement, Pixels, Point, QuitMode, Render, SharedString, StatefulInteractiveElement,
-    Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, rgb, size,
+    App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, QuitMode, Render, SharedString,
+    StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, img, px, rgb, size,
 };
 use gpui_platform::application;
 use std::path::PathBuf;
@@ -27,9 +28,11 @@ const MIN_BOARD_SIZE: f32 = 220.0;
 
 struct ReviewApp {
     game: Game,
+    focus_handle: FocusHandle,
     current_ply: usize,
     variations: VariationTree,
     active_variation: Option<usize>,
+    side_line_mode: bool,
     selected: Option<Square>,
     pending_promotion: Option<(Square, Square)>,
     arrows: Vec<(Square, Square)>,
@@ -44,6 +47,8 @@ struct ReviewApp {
     engine_path: Option<PathBuf>,
     analysis: Vec<Option<engine::Analysis>>,
     analysis_progress: Option<(usize, usize)>,
+    accuracy: Option<crate::accuracy::GameAccuracy>,
+    accuracy_depth: Option<u8>,
     analysis_error: Option<String>,
     next_analysis_run_id: u64,
     active_analysis_run_id: Option<u64>,
@@ -74,8 +79,6 @@ impl Render for ReviewApp {
             right_panel_width,
         );
         let piece_size = board_size / 8.0 * 0.93;
-        let move_list_max_height = (viewport_height * 0.44).clamp(180.0, 440.0);
-        let right_panel_max_height = (viewport_height - 48.0).max(260.0);
         let material = self.current_material_state();
         let move_label = if let Some(id) = self.active_variation {
             self.variations
@@ -125,6 +128,22 @@ impl Render for ReviewApp {
             .size_full()
             .relative()
             .flex()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if !app.focus_handle.is_focused(window) {
+                    return;
+                }
+                let direction = match event.keystroke.key.as_str() {
+                    "left" => ReviewArrow::Left,
+                    "right" => ReviewArrow::Right,
+                    "up" => ReviewArrow::Up,
+                    "down" => ReviewArrow::Down,
+                    _ => return,
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                app.navigate_with_arrow(direction, cx);
+            }))
             .bg(rgb(theme::CANVAS_BG))
             .text_color(rgb(theme::TEXT_PRIMARY))
             .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
@@ -151,14 +170,15 @@ impl Render for ReviewApp {
                     .child(
                         div()
                             .id("right-review-panel")
+                            .flex_shrink_0()
                             .w(px(right_panel_width))
-                            .max_h(px(right_panel_max_height))
-                            .overflow_y_scroll()
+                            .h_full()
+                            .min_h(px(0.0))
                             .flex()
                             .flex_col()
-                            .gap_4()
-                            .child(self.moves_panel(move_label, move_list_max_height, cx))
-                            .child(self.engine_panel(cx)),
+                            .gap_3()
+                            .child(self.engine_panel(cx))
+                            .child(self.moves_panel(move_label, cx)),
                     ),
             )
             .child(self.drag_overlay(piece_size))
@@ -166,6 +186,26 @@ impl Render for ReviewApp {
 }
 
 impl ReviewApp {
+    pub(super) fn toggle_side_line_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.side_line_mode = enabled;
+        self.selected = None;
+        cx.notify();
+    }
+
+    fn navigate_with_arrow(&mut self, direction: ReviewArrow, cx: &mut Context<Self>) {
+        if self.active_variation.is_some() {
+            match direction {
+                ReviewArrow::Left => self.step_previous(cx),
+                ReviewArrow::Right => self.step_next(cx),
+                ReviewArrow::Up => self.navigate_to(0, cx),
+                ReviewArrow::Down => self.navigate_to(self.game.moves.len(), cx),
+            }
+            return;
+        }
+        let target = keyboard_navigation_target(self.current_ply, self.game.moves.len(), direction);
+        self.navigate_to(target, cx);
+    }
+
     pub(super) fn current_position_ref(&self) -> PositionRef {
         self.active_variation
             .map(PositionRef::Variation)
@@ -180,6 +220,15 @@ impl ReviewApp {
                 .node(id)
                 .map(|node| node.board)
                 .unwrap_or(self.game.positions[self.current_ply]),
+        }
+    }
+
+    pub(super) fn can_make_move(&self) -> bool {
+        match self.current_position_ref() {
+            PositionRef::Mainline(ply) => {
+                can_edit_mainline(ply, self.game.moves.len(), self.side_line_mode)
+            }
+            position @ PositionRef::Variation(_) => self.variations.moves_from(position).is_empty(),
         }
     }
 
@@ -376,8 +425,13 @@ impl ReviewApp {
     }
 
     pub(super) fn navigate_to(&mut self, ply: usize, cx: &mut Context<Self>) {
+        let side_line_mode_changed = self.side_line_mode;
+        self.side_line_mode = false;
         let next_ply = ply.min(self.game.moves.len());
         if next_ply == self.current_ply && self.active_variation.is_none() {
+            if side_line_mode_changed {
+                cx.notify();
+            }
             return;
         }
         let previous_eval = self.current_eval();
@@ -462,6 +516,7 @@ impl ReviewApp {
         previous_eval_label: String,
         cx: &mut Context<Self>,
     ) {
+        self.side_line_mode = false;
         self.selected = None;
         self.pending_promotion = None;
         self.eval_transition_from = previous_eval;
@@ -539,7 +594,8 @@ fn responsive_board_size(
     sidebar_width: f32,
     panel_width: f32,
 ) -> f32 {
-    let available_width = (viewport_width - sidebar_width - panel_width - 140.0).max(MIN_BOARD_SIZE);
+    let available_width =
+        (viewport_width - sidebar_width - panel_width - 140.0).max(MIN_BOARD_SIZE);
     let available_height = (viewport_height - 140.0).max(MIN_BOARD_SIZE);
     available_width.min(available_height).min(MAX_BOARD_SIZE)
 }
@@ -605,12 +661,14 @@ pub fn run() {
                     }),
                     ..Default::default()
                 },
-                move |_, cx| {
-                    cx.new(move |_| ReviewApp {
+                move |window, cx| {
+                    let app = cx.new(move |cx| ReviewApp {
                         game: Game::start_position(),
+                        focus_handle: cx.focus_handle(),
                         current_ply: 0,
                         variations: VariationTree::default(),
                         active_variation: None,
+                        side_line_mode: false,
                         selected: None,
                         pending_promotion: None,
                         arrows: Vec::new(),
@@ -625,6 +683,8 @@ pub fn run() {
                         engine_path,
                         analysis: vec![None; 1],
                         analysis_progress: None,
+                        accuracy: None,
+                        accuracy_depth: None,
                         analysis_error: None,
                         next_analysis_run_id: 1,
                         active_analysis_run_id: None,
@@ -639,7 +699,10 @@ pub fn run() {
                         eval_transition_id: 0,
                         notice: String::new(),
                         notice_is_error: false,
-                    })
+                    });
+                    let focus_handle = app.read(cx).focus_handle.clone();
+                    focus_handle.focus(window, cx);
+                    app
                 },
             )
             .detach_and_log_err(cx);
@@ -647,9 +710,30 @@ pub fn run() {
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewArrow {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+fn keyboard_navigation_target(current: usize, total: usize, direction: ReviewArrow) -> usize {
+    match direction {
+        ReviewArrow::Left => current.saturating_sub(1),
+        ReviewArrow::Right => current.saturating_add(1).min(total),
+        ReviewArrow::Up => 0,
+        ReviewArrow::Down => total,
+    }
+}
+
+fn can_edit_mainline(current_ply: usize, total_moves: usize, side_line_mode: bool) -> bool {
+    current_ply == total_moves || side_line_mode
+}
+
 #[cfg(test)]
 mod tests {
-    use super::move_sound;
+    use super::{ReviewArrow, can_edit_mainline, keyboard_navigation_target, move_sound};
     use crate::audio::SoundEvent;
     use chess::{Board, ChessMove, MoveGen, Piece, Square};
     use std::str::FromStr;
@@ -666,6 +750,23 @@ mod tests {
             })
             .expect("test move is legal");
         (board.make_move_new(mv), mv)
+    }
+
+    #[test]
+    fn keyboard_navigation_clamps_at_the_first_and_last_moves() {
+        assert_eq!(keyboard_navigation_target(0, 12, ReviewArrow::Left), 0);
+        assert_eq!(keyboard_navigation_target(0, 12, ReviewArrow::Right), 1);
+        assert_eq!(keyboard_navigation_target(8, 12, ReviewArrow::Up), 0);
+        assert_eq!(keyboard_navigation_target(8, 12, ReviewArrow::Down), 12);
+        assert_eq!(keyboard_navigation_target(12, 12, ReviewArrow::Right), 12);
+        assert_eq!(keyboard_navigation_target(12, 12, ReviewArrow::Left), 11);
+    }
+
+    #[test]
+    fn earlier_saved_positions_are_read_only_until_side_line_mode_is_enabled() {
+        assert!(!can_edit_mainline(4, 12, false));
+        assert!(can_edit_mainline(4, 12, true));
+        assert!(can_edit_mainline(12, 12, false));
     }
 
     #[test]

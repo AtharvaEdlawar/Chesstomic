@@ -1,3 +1,4 @@
+mod accuracy;
 mod app;
 mod assets;
 mod audio;

@@ -55,6 +55,8 @@ impl ReviewApp {
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
         self.analysis = vec![None; self.game.positions.len()];
         self.has_game_analysis = false;
+        self.accuracy = None;
+        self.accuracy_depth = None;
         self.analysis_progress = None;
         self.analysis_error = None;
         self.notice = "Engine selected".into();
@@ -74,6 +76,11 @@ impl ReviewApp {
         let previous_eval = self.current_eval();
         let previous_eval_label = self.current_eval_label();
         self.cancel_live_analysis();
+        let accuracy_depth = self.game.has_result.then(|| match self.search_limit {
+            engine::SearchLimit::Depth(depth) => depth,
+            engine::SearchLimit::MoveTime(_) => 12,
+        });
+        let limit = accuracy_depth.map_or(self.search_limit, engine::SearchLimit::Depth);
         let positions = analysis_positions(&self.game);
         let total = positions.len();
         let run_id = self.next_analysis_run_id;
@@ -86,9 +93,10 @@ impl ReviewApp {
         self.eval_transition_id = self.eval_transition_id.wrapping_add(1);
         self.analysis = vec![None; total];
         self.has_game_analysis = false;
+        self.accuracy = None;
+        self.accuracy_depth = accuracy_depth;
         self.analysis_error = None;
         self.analysis_progress = Some((0, total));
-        let limit = self.search_limit;
         let (sender, receiver) = async_channel::unbounded();
         std::thread::spawn(move || {
             let result = engine::analyze_positions(
@@ -142,6 +150,14 @@ impl ReviewApp {
                             result: Ok(Some(results)),
                             ..
                         } => {
+                            if app.accuracy_depth.is_some() {
+                                let book = crate::book::review_game(&app.game);
+                                app.accuracy = crate::accuracy::calculate_game_accuracy(
+                                    &app.game.positions,
+                                    &results,
+                                    &book.book_moves,
+                                );
+                            }
                             app.analysis = results.into_iter().map(Some).collect();
                             app.has_game_analysis = true;
                             app.analysis_progress = None;
@@ -321,6 +337,8 @@ impl ReviewApp {
         self.search_limit = limit;
         self.analysis = vec![None; self.game.positions.len()];
         self.has_game_analysis = false;
+        self.accuracy = None;
+        self.accuracy_depth = None;
         self.variations.clear_analysis();
         self.eval_transition_from = previous_eval;
         self.eval_transition_label = previous_eval_label;

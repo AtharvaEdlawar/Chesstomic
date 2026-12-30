@@ -9,6 +9,7 @@ pub struct Game {
     pub white: String,
     pub black: String,
     pub started_from_custom_fen: bool,
+    pub has_result: bool,
     #[allow(dead_code)] // Parsed PGN termination metadata retained for result/sound handling.
     pub ended_by_resignation: bool,
 }
@@ -22,6 +23,7 @@ impl Game {
             white: "White".into(),
             black: "Black".into(),
             started_from_custom_fen: false,
+            has_result: false,
             ended_by_resignation: false,
         }
     }
@@ -100,6 +102,11 @@ impl Game {
             .is_some_and(|value| matches!(value, "1-0" | "0-1"));
         let ended_by_resignation = termination_says_resignation
             || (decisive_result && board.status() != BoardStatus::Checkmate);
+        let has_result = result
+            .as_deref()
+            .is_some_and(|value| matches!(value, "1-0" | "0-1" | "1/2-1/2"))
+            || termination_says_resignation
+            || board.status() != BoardStatus::Ongoing;
         Ok(Self {
             positions,
             moves,
@@ -107,6 +114,7 @@ impl Game {
             white,
             black,
             started_from_custom_fen,
+            has_result,
             ended_by_resignation,
         })
     }
