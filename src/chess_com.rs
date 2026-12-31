@@ -1,5 +1,5 @@
-use serde::Deserialize;
-use std::time::Duration;
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, time::Duration};
 
 const API_BASE: &str = "https://api.chess.com/pub/player";
 const USER_AGENT: &str = "ChessTomic/0.1 (local desktop chess review app)";
@@ -18,7 +18,7 @@ pub struct PlayerProfile {
     pub rapid: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentGame {
     pub id: String,
     pub white_username: String,
@@ -458,12 +458,91 @@ pub fn detect_image_format(bytes: &[u8]) -> gpui::ImageFormat {
     }
 }
 
+fn saved_games_path() -> Option<PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    Some(root.join("ChessTomic").join("saved_games.json"))
+}
+
+pub fn load_saved_games() -> Vec<RecentGame> {
+    let Some(path) = saved_games_path() else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn save_games(games: &[RecentGame]) {
+    let Some(path) = saved_games_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_vec_pretty(games) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+/// Inserts incoming games that aren't already in `existing` (deduplicated by `id`),
+/// placing newest incoming games first. Returns the number of newly added games.
+pub fn merge_saved_games(existing: &mut Vec<RecentGame>, incoming: &[RecentGame]) -> usize {
+    let mut added = Vec::new();
+    for game in incoming {
+        if !existing.iter().any(|g| g.id == game.id)
+            && !added.iter().any(|g: &RecentGame| g.id == game.id)
+        {
+            added.push(game.clone());
+        }
+    }
+    let count = added.len();
+    if count > 0 {
+        added.append(existing);
+        *existing = added;
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiGame, ApiPlayer, convert_game, format_time_control, format_unix_date,
-        validate_username,
+        ApiGame, ApiPlayer, RecentGame, convert_game, format_time_control, format_unix_date,
+        merge_saved_games, validate_username,
     };
+
+    #[test]
+    fn merge_saved_games_deduplicates_and_prepends_new_entries() {
+        let mk = |id: &str| RecentGame {
+            id: id.into(),
+            white_username: "a".into(),
+            white_rating: Some(1500),
+            black_username: "b".into(),
+            black_rating: Some(1400),
+            result_label: "1-0".into(),
+            white_won: Some(true),
+            time_class: "Blitz".into(),
+            time_control_display: "Blitz 3+0".into(),
+            date_display: "Dec 31, 2026".into(),
+            rules: "chess".into(),
+            pgn: Some("1. e4 e5".into()),
+            url: Some(id.into()),
+        };
+        let mut saved = vec![mk("g1"), mk("g2")];
+        let added = merge_saved_games(&mut saved, &[mk("g3"), mk("g1"), mk("g3")]);
+        assert_eq!(added, 1);
+        let ids: Vec<&str> = saved.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, vec!["g3", "g1", "g2"]);
+    }
 
     #[test]
     fn validates_chess_com_usernames() {

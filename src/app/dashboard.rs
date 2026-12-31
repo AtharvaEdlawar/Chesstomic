@@ -76,6 +76,7 @@ pub(super) struct DashboardState {
     pub profile: Option<PlayerProfile>,
     pub avatar: Option<Arc<Image>>,
     pub games: Vec<RecentGame>,
+    pub saved_games: Vec<RecentGame>,
     pub selected_game_id: Option<String>,
     pub graph_mode: GraphMode,
     pub hovered_graph_ply: Option<usize>,
@@ -85,6 +86,8 @@ pub(super) struct DashboardState {
 
 impl Default for DashboardState {
     fn default() -> Self {
+        let saved_games = chess_com::load_saved_games();
+        let selected_game_id = saved_games.first().map(|g| g.id.clone());
         Self {
             username_input: String::new(),
             input_focused: false,
@@ -94,7 +97,8 @@ impl Default for DashboardState {
             profile: None,
             avatar: None,
             games: Vec::new(),
-            selected_game_id: None,
+            saved_games,
+            selected_game_id,
             graph_mode: GraphMode::Evaluation,
             hovered_graph_ply: None,
             analyses: HashMap::new(),
@@ -177,8 +181,23 @@ impl ReviewApp {
         }
     }
 
+    fn find_dashboard_game(&self, game_id: &str) -> Option<&RecentGame> {
+        self.dashboard
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .or_else(|| self.dashboard.saved_games.iter().find(|g| g.id == game_id))
+    }
+
     pub(super) fn refresh_dashboard_cached_analyses(&mut self) {
-        for g in &self.dashboard.games {
+        let all_games: Vec<RecentGame> = self
+            .dashboard
+            .games
+            .iter()
+            .chain(self.dashboard.saved_games.iter())
+            .cloned()
+            .collect();
+        for g in &all_games {
             if self
                 .dashboard
                 .analyses
@@ -205,6 +224,33 @@ impl ReviewApp {
                 }
             }
         }
+    }
+
+    pub(super) fn remove_saved_game(&mut self, game_id: &str, cx: &mut Context<Self>) {
+        let before = self.dashboard.saved_games.len();
+        self.dashboard.saved_games.retain(|g| g.id != game_id);
+        if self.dashboard.saved_games.len() != before {
+            chess_com::save_games(&self.dashboard.saved_games);
+            if self.dashboard.selected_game_id.as_deref() == Some(game_id) {
+                self.dashboard.selected_game_id = self
+                    .dashboard
+                    .games
+                    .first()
+                    .or_else(|| self.dashboard.saved_games.first())
+                    .map(|g| g.id.clone());
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_saved_games(&mut self, cx: &mut Context<Self>) {
+        if self.dashboard.saved_games.is_empty() {
+            return;
+        }
+        self.dashboard.saved_games.clear();
+        chess_com::save_games(&self.dashboard.saved_games);
+        self.dashboard.status_notice = Some("Cleared saved games.".into());
+        cx.notify();
     }
 
     pub(super) fn fetch_chess_com_profile(&mut self, cx: &mut Context<Self>) {
@@ -252,10 +298,24 @@ impl ReviewApp {
                         });
                         app.dashboard.username_input = payload.profile.username.clone();
                         app.dashboard.profile = Some(payload.profile);
-                        app.dashboard.selected_game_id =
-                            payload.games.first().map(|g| g.id.clone());
+                        app.dashboard.selected_game_id = payload
+                            .games
+                            .first()
+                            .or_else(|| app.dashboard.saved_games.first())
+                            .map(|g| g.id.clone());
+                        let newly_saved =
+                            chess_com::merge_saved_games(&mut app.dashboard.saved_games, &payload.games);
+                        if newly_saved > 0 {
+                            chess_com::save_games(&app.dashboard.saved_games);
+                        }
                         app.dashboard.games = payload.games;
                         app.dashboard.error = None;
+                        if newly_saved > 0 {
+                            app.dashboard.status_notice = Some(format!(
+                                "Saved {newly_saved} new {} to Your Games.",
+                                if newly_saved == 1 { "game" } else { "games" }
+                            ));
+                        }
                         app.refresh_dashboard_cached_analyses();
                     }
                     Err(err) => {
@@ -272,7 +332,7 @@ impl ReviewApp {
     /// Loads the game into the Analysis screen and immediately starts Stockfish analysis
     /// (or shows cached results if already analyzed).
     pub(super) fn analyze_dashboard_game(&mut self, game_id: String, cx: &mut Context<Self>) {
-        let Some(recent) = self.dashboard.games.iter().find(|g| g.id == game_id).cloned() else {
+        let Some(recent) = self.find_dashboard_game(&game_id).cloned() else {
             return;
         };
         self.dashboard.selected_game_id = Some(game_id.clone());
@@ -312,7 +372,7 @@ impl ReviewApp {
     }
 
     pub(super) fn view_dashboard_game(&mut self, game_id: &str, cx: &mut Context<Self>) {
-        let Some(recent) = self.dashboard.games.iter().find(|g| g.id == game_id).cloned() else {
+        let Some(recent) = self.find_dashboard_game(game_id).cloned() else {
             return;
         };
         let Some(pgn) = recent.pgn.as_deref() else {
@@ -365,6 +425,7 @@ impl ReviewApp {
                     .child(self.dashboard_games_section(cx))
                     .child(self.dashboard_analysis_card(cx)),
             )
+            .child(self.dashboard_saved_games_section(cx))
     }
 
     fn dashboard_header(&self) -> impl IntoElement {
@@ -1016,12 +1077,275 @@ impl ReviewApp {
             .child(list)
     }
 
+    fn dashboard_saved_games_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.dashboard.saved_games.len();
+        let mut header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(format!("Your Games ({count})")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("Fetched games saved locally across restarts."),
+                    ),
+            );
+
+        if count > 0 {
+            header = header.child(
+                div()
+                    .id("clear-saved-games-btn")
+                    .px_3()
+                    .py(px(5.0))
+                    .rounded_md()
+                    .bg(rgb(theme::ROW_ALT))
+                    .border_1()
+                    .border_color(rgb(theme::CARD_BORDER))
+                    .hover(|style| style.bg(rgb(theme::ERROR_BG)).text_color(rgb(theme::ERROR_TEXT)))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| app.clear_saved_games(cx)))
+                    .child("Clear all"),
+            );
+        }
+
+        let mut list = div().flex().flex_wrap().gap_3();
+        if count == 0 {
+            list = list.child(
+                div()
+                    .w_full()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(rgb(theme::CARD_BG))
+                    .border_1()
+                    .border_color(rgb(theme::CARD_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("No saved games yet. Games fetched from Chess.com are saved here automatically."),
+            );
+        } else {
+            for game in &self.dashboard.saved_games {
+                let game_id = game.id.clone();
+                let click_id = game_id.clone();
+                let analyze_id = game_id.clone();
+                let remove_id = game_id.clone();
+                let selected = self.dashboard.selected_game_id.as_deref() == Some(&game_id);
+                let analysis_state = self.dashboard.analyses.get(&game_id);
+                let supported = game.is_supported();
+                let result_bg = match game.white_won {
+                    Some(true) => theme::SAGE_SOFT,
+                    Some(false) => theme::SURFACE_MUTED,
+                    None => theme::ROW_ALT,
+                };
+                let (btn_label, btn_disabled) = if !supported {
+                    ("Unsupported", true)
+                } else if analysis_state.is_some_and(|st| st.completed) {
+                    ("Review", false)
+                } else {
+                    ("Analyze", false)
+                };
+
+                let mut analyze_btn = div()
+                    .id(SharedString::from(format!("saved-analyze-{game_id}")))
+                    .px_2()
+                    .py(px(4.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::CARD_BORDER))
+                    .bg(rgb(if btn_disabled {
+                        theme::ROW_ALT
+                    } else {
+                        theme::CARD_BG
+                    }))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if btn_disabled {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }))
+                    .child(btn_label);
+                if !btn_disabled {
+                    analyze_btn = analyze_btn
+                        .hover(|style| {
+                            style
+                                .bg(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::ACCENT_TEXT))
+                                .border_color(rgb(theme::ACCENT))
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.analyze_dashboard_game(analyze_id.clone(), cx);
+                        }));
+                }
+
+                let mut card = div()
+                    .id(SharedString::from(format!("saved-game-{game_id}")))
+                    .w(px(310.0))
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(if selected {
+                        theme::SAGE_SOFT
+                    } else {
+                        theme::CARD_BG
+                    }))
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::SAGE_SELECTED_BORDER
+                    } else {
+                        theme::CARD_BORDER
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(rgb(theme::SAGE_SELECTED_BORDER)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.dashboard.selected_game_id = Some(click_id.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .truncate()
+                                            .child(format_player_with_rating(
+                                                &game.white_username,
+                                                game.white_rating,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .truncate()
+                                            .child(format_player_with_rating(
+                                                &game.black_username,
+                                                game.black_rating,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded_md()
+                                    .bg(rgb(result_bg))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(game.result_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("saved-remove-{game_id}")))
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(theme::ERROR_BG))
+                                            .text_color(rgb(theme::ERROR_TEXT))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.remove_saved_game(&remove_id, cx);
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(rgb(theme::CARD_DIVIDER))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · {}",
+                                        game.time_control_display, game.date_display
+                                    )),
+                            )
+                            .child(analyze_btn),
+                    );
+
+                if let Some(acc) = analysis_state.and_then(|s| s.accuracy) {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ACCENT))
+                            .child(format!(
+                                "Accuracy (est.): W {:.1}% · B {:.1}%",
+                                acc.white, acc.black
+                            )),
+                    );
+                }
+
+                list = list.child(card);
+            }
+        }
+
+        div()
+            .w_full()
+            .pt_3()
+            .border_t_1()
+            .border_color(rgb(theme::CARD_DIVIDER))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(header)
+            .child(list)
+    }
+
     fn dashboard_analysis_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_game = self
             .dashboard
             .selected_game_id
             .as_deref()
-            .and_then(|id| self.dashboard.games.iter().find(|g| g.id == id));
+            .and_then(|id| self.find_dashboard_game(id));
 
         let Some(game) = selected_game else {
             return div()
