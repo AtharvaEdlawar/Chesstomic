@@ -70,6 +70,7 @@ struct ReviewApp {
     eval_transition_from: f32,
     eval_transition_label: String,
     eval_transition_id: u64,
+    hovered_eval_ply: Option<usize>,
     notice: String,
     notice_is_error: bool,
 }
@@ -713,6 +714,7 @@ pub fn run() {
                         eval_transition_from: 0.5,
                         eval_transition_label: "--".into(),
                         eval_transition_id: 0,
+                        hovered_eval_ply: None,
                         notice: String::new(),
                         notice_is_error: false,
                     });

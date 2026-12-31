@@ -38,10 +38,10 @@ pub(super) const NOTICE_TEXT: u32 = 0x215035;
 pub(super) const ERROR_BG: u32 = 0xf6dfd9;
 pub(super) const ERROR_TEXT: u32 = 0x8a2f26;
 
-// Dashboard Evaluation graph
-pub(super) const GRAPH_LINE: u32 = 0x3b8a36;
-pub(super) const GRAPH_FILL: u32 = 0x62b05b52;
-pub(super) const GRAPH_GRID: u32 = 0xded9cbcc;
+// Evaluation graph (Chess.com style: dark #403d39 backdrop, single continuous white fill from bottom)
+pub(super) const GRAPH_BG: u32 = 0x403d39;
+pub(super) const GRAPH_WHITE_FILL: u32 = 0xf4f4f2ff;
+pub(super) const GRAPH_ZERO_LINE: u32 = 0x99958e88;
 
 // Chessboard
 pub(super) const BOARD_LIGHT: u32 = 0xede6d6;

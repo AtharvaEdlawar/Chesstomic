@@ -299,8 +299,9 @@ impl ReviewApp {
         let values = self
             .analysis
             .iter()
-            .map(|entry| entry.as_ref().map(engine::Analysis::white_advantage))
+            .map(|entry| entry.as_ref().map(compressed_eval_unit))
             .collect::<Vec<_>>();
+        let total_plies = values.len().saturating_sub(1);
         let points = values.clone();
         let marks = labels
             .iter()
@@ -308,20 +309,16 @@ impl ReviewApp {
             .filter_map(|(index, label)| {
                 matches!(
                     label,
-                    Some(
-                        MoveLabel::Inaccuracy
-                            | MoveLabel::Mistake
-                            | MoveLabel::Miss
-                            | MoveLabel::Blunder
-                    )
+                    Some(MoveLabel::Inaccuracy | MoveLabel::Mistake | MoveLabel::Blunder)
                 )
                 .then_some((index + 1, label.map(move_label_square_color)))
             })
             .collect::<Vec<_>>();
+        let graph_marks = marks.clone();
         let graph = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                paint_evaluation_graph(bounds, window, &points, &marks);
+                paint_evaluation_graph(bounds, window, &points, &graph_marks);
             },
         )
         .absolute()
@@ -334,34 +331,106 @@ impl ReviewApp {
             .top_0()
             .left_0()
             .right_0()
-            .bottom_0()
-            .flex();
+            .bottom_0();
         for index in 0..values.len() {
+            let (start, end) = eval_graph_hit_range(index, total_plies);
             hit_targets = hit_targets.child(
                 div()
                     .id(format!("evaluation-position-{index}"))
-                    .flex_1()
-                    .h_full()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(start))
+                    .w(relative((end - start).max(0.0)))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x2f5a4418)))
+                    .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if app.hovered_eval_ply != Some(index) {
+                                app.hovered_eval_ply = Some(index);
+                                cx.notify();
+                            }
+                        } else if app.hovered_eval_ply == Some(index) {
+                            app.hovered_eval_ply = None;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.navigate_to(index.min(app.game.moves.len()), cx);
                     })),
             );
         }
 
+        let header_score = self
+            .hovered_eval_ply
+            .and_then(|ply| {
+                self.analysis
+                    .get(ply)
+                    .and_then(Option::as_ref)
+                    .map(|a| (ply, real_eval_label(a)))
+            })
+            .map(|(ply, label)| {
+                if ply == 0 {
+                    format!("Start · {label}")
+                } else {
+                    format!("Move {} · {label}", (ply + 1) / 2)
+                }
+            });
+
+        let ticks = x_axis_move_ticks(total_plies);
+        let x_axis = if total_plies > 0 {
+            let mut axis = div().relative().w_full().h(px(14.0));
+            for (ply, label) in ticks {
+                let frac = eval_graph_x_frac(ply, total_plies);
+                axis = axis.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(relative(frac))
+                        .ml(px(if frac > 0.9 { -14.0 } else { -4.0 }))
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(label),
+                );
+            }
+            axis.into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
         div()
             .w_full()
-            .h(px(154.0))
+            .h(px(172.0))
             .flex()
             .flex_col()
             .gap_1()
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("White advantage"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child("White advantage"),
+                    )
+                    .child(if let Some(tip) = header_score {
+                        div()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(rgb(theme::ROW_ALT))
+                            .border_1()
+                            .border_color(rgb(theme::CARD_BORDER))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(tip)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
             )
             .child(
                 div()
@@ -370,10 +439,12 @@ impl ReviewApp {
                     .flex_1()
                     .min_h(px(0.0))
                     .rounded_md()
-                    .bg(rgb(theme::ROW_ALT))
+                    .overflow_hidden()
+                    .bg(rgb(theme::GRAPH_BG))
                     .child(graph)
                     .child(hit_targets),
             )
+            .child(x_axis)
     }
 
     pub(super) fn review_panel(
@@ -1635,7 +1706,175 @@ mod analysis_button_tests {
     }
 }
 
-fn paint_evaluation_graph(
+/// Compressed evaluation in `[-1.0, +1.0]` from White's POV using
+/// `y = 2 / (1 + exp(-0.00368208 * cp)) - 1`. Mates map to `+1.0` / `-1.0`.
+pub(super) fn compressed_eval_y(analysis: &engine::Analysis) -> f32 {
+    if let Some(terminal) = analysis.terminal {
+        return match terminal {
+            engine::TerminalResult::WhiteWins => 1.0,
+            engine::TerminalResult::BlackWins => -1.0,
+            engine::TerminalResult::Draw => 0.0,
+        };
+    }
+    if let Some(mate) = analysis.white_mate_in {
+        return if mate > 0 { 1.0 } else { -1.0 };
+    }
+    let cp = analysis.white_score_cp.unwrap_or(0) as f64;
+    let y = 2.0 / (1.0 + (-0.003_682_08 * cp).exp()) - 1.0;
+    y.clamp(-1.0, 1.0) as f32
+}
+
+/// Maps `compressed_eval_y` from `[-1, +1]` to `[0, 1]` for vertical plotting.
+pub(super) fn compressed_eval_unit(analysis: &engine::Analysis) -> f32 {
+    ((compressed_eval_y(analysis) + 1.0) * 0.5).clamp(0.0, 1.0)
+}
+
+/// Real human-readable score for tooltips (e.g. `+8.3`, `-1.4`, `M4`, `-M2`).
+pub(super) fn real_eval_label(analysis: &engine::Analysis) -> String {
+    if let Some(terminal) = analysis.terminal {
+        return terminal.label().into();
+    }
+    if let Some(mate) = analysis.white_mate_in {
+        return if mate > 0 {
+            format!("M{mate}")
+        } else {
+            format!("-M{}", mate.unsigned_abs())
+        };
+    }
+    match analysis.white_score_cp {
+        Some(cp) => {
+            let pawns = cp as f64 / 100.0;
+            if cp == 0 {
+                "0.0".into()
+            } else {
+                format!("{pawns:+.1}")
+            }
+        }
+        None => "--".into(),
+    }
+}
+
+/// Numeric x-axis tick positions `(ply_index, label)` at moves `1, 5, 10, 15, ...`
+/// placed at each move's actual White-ply data point.
+pub(super) fn x_axis_move_ticks(total_plies: usize) -> Vec<(usize, String)> {
+    if total_plies == 0 {
+        return Vec::new();
+    }
+    let total_moves = (total_plies + 1) / 2;
+    let mut ticks = Vec::new();
+    let mut m = 1usize;
+    while m <= total_moves {
+        let ply = (m - 1) * 2 + 1;
+        if ply <= total_plies {
+            ticks.push((ply, m.to_string()));
+        }
+        m = if m == 1 { 5 } else { m + 5 };
+    }
+    ticks
+}
+
+#[cfg(test)]
+mod eval_graph_tests {
+    use super::{compressed_eval_y, real_eval_label, x_axis_move_ticks};
+    use crate::engine::{Analysis, TerminalResult};
+
+    fn cp(score: i32) -> Analysis {
+        Analysis {
+            depth: 12,
+            candidates: Vec::new(),
+            white_score_cp: Some(score),
+            white_mate_in: None,
+            terminal: None,
+        }
+    }
+
+    #[test]
+    fn compressed_eval_uses_requested_formula_and_mate_bounds() {
+        assert!((compressed_eval_y(&cp(0))).abs() < 1e-6);
+        let pos = compressed_eval_y(&cp(830));
+        let neg = compressed_eval_y(&cp(-830));
+        assert!(pos > 0.90 && pos < 1.0);
+        assert!((pos + neg).abs() < 1e-5);
+        assert_eq!(
+            compressed_eval_y(&Analysis {
+                depth: 12,
+                candidates: Vec::new(),
+                white_score_cp: None,
+                white_mate_in: Some(4),
+                terminal: None,
+            }),
+            1.0
+        );
+        assert_eq!(
+            compressed_eval_y(&Analysis {
+                depth: 12,
+                candidates: Vec::new(),
+                white_score_cp: None,
+                white_mate_in: Some(-2),
+                terminal: None,
+            }),
+            -1.0
+        );
+        assert_eq!(
+            compressed_eval_y(&Analysis {
+                depth: 0,
+                candidates: Vec::new(),
+                white_score_cp: None,
+                white_mate_in: None,
+                terminal: Some(TerminalResult::Draw),
+            }),
+            0.0
+        );
+        assert_eq!(real_eval_label(&cp(830)), "+8.3");
+        assert_eq!(
+            real_eval_label(&Analysis {
+                depth: 12,
+                candidates: Vec::new(),
+                white_score_cp: None,
+                white_mate_in: Some(4),
+                terminal: None,
+            }),
+            "M4"
+        );
+    }
+
+    #[test]
+    fn x_axis_ticks_place_moves_1_5_10_at_actual_ply_indices() {
+        let ticks = x_axis_move_ticks(30);
+        assert_eq!(
+            ticks,
+            vec![
+                (1, "1".into()),
+                (9, "5".into()),
+                (19, "10".into()),
+                (29, "15".into()),
+            ]
+        );
+    }
+}
+
+/// Shared horizontal position `[0.0, 1.0]` used by curve points, dots,
+/// hover hit areas, and x-axis ticks so everything lines up exactly.
+pub(super) fn eval_graph_x_frac(ply: usize, total_plies: usize) -> f32 {
+    if total_plies == 0 {
+        0.5
+    } else {
+        (ply as f32 / total_plies as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Exact horizontal slice `[start, end]` in `[0.0, 1.0]` owned by `ply`'s
+/// transparent hover hit area, centered on `eval_graph_x_frac(ply, total_plies)`.
+pub(super) fn eval_graph_hit_range(ply: usize, total_plies: usize) -> (f32, f32) {
+    if total_plies == 0 {
+        return (0.0, 1.0);
+    }
+    let start = ((ply as f32 - 0.5) / total_plies as f32).max(0.0);
+    let end = ((ply as f32 + 0.5) / total_plies as f32).min(1.0);
+    (start, end)
+}
+
+pub(super) fn paint_evaluation_graph(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     values: &[Option<f32>],
@@ -1644,62 +1883,62 @@ fn paint_evaluation_graph(
     if values.is_empty() {
         return;
     }
-    let left = bounds.origin.x.as_f32() + 7.0;
-    let top = bounds.origin.y.as_f32() + 7.0;
-    let width = (bounds.size.width.as_f32() - 14.0).max(1.0);
-    let height = (bounds.size.height.as_f32() - 14.0).max(1.0);
-    let x_at = |index: usize| {
-        left + if values.len() <= 1 {
-            width / 2.0
-        } else {
-            width * index as f32 / (values.len() - 1) as f32
-        }
-    };
-    let y_at = |advantage: f32| top + height * (1.0 - advantage.clamp(0.0, 1.0));
+    let left = bounds.origin.x.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let width = bounds.size.width.as_f32().max(1.0);
+    let height = bounds.size.height.as_f32().max(1.0);
+    let bottom = top + height;
+    let total_plies = values.len().saturating_sub(1);
 
-    let center_y = y_at(0.5);
+    // Map y from [-1..+1] (stored as unit [0..1]) with 5% padding at top and bottom.
+    let pad_y = height * 0.05;
+    let inner_h = (height - pad_y * 2.0).max(1.0);
+    let x_at = |ply: usize| left + width * eval_graph_x_frac(ply, total_plies);
+    let y_at = |unit: f32| top + pad_y + inner_h * (1.0 - unit.clamp(0.0, 1.0));
+
+    // One continuous white polygon from the bottom of the chart up to the evaluation curve.
+    let pts: Vec<(f32, f32)> = values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.map(|u| (x_at(i), y_at(u))))
+        .collect();
+    if pts.len() >= 2 {
+        let mut poly = Vec::with_capacity(pts.len() + 2);
+        poly.push(point(px(pts[0].0), px(bottom)));
+        for &(x, y) in &pts {
+            poly.push(point(px(x), px(y)));
+        }
+        poly.push(point(px(pts[pts.len() - 1].0), px(bottom)));
+        let mut area = PathBuilder::fill();
+        area.add_polygon(&poly, true);
+        if let Ok(path) = area.build() {
+            window.paint_path(path, rgba(theme::GRAPH_WHITE_FILL));
+        }
+    }
+
+    // Thin grey line at zero (no other gridlines and no dark outline stroke).
+    let zero_y = y_at(0.5);
     let mut baseline = PathBuilder::stroke(px(1.0));
-    baseline.move_to(point(px(left), px(center_y)));
-    baseline.line_to(point(px(left + width), px(center_y)));
+    baseline.move_to(point(px(left), px(zero_y)));
+    baseline.line_to(point(px(left + width), px(zero_y)));
     if let Ok(path) = baseline.build() {
-        window.paint_path(path, rgba(0x6c7f7266));
+        window.paint_path(path, rgba(theme::GRAPH_ZERO_LINE));
     }
 
-    let mut line = PathBuilder::stroke(px(2.5));
-    let mut drawing = false;
-    for (index, value) in values.iter().enumerate() {
-        if let Some(value) = value {
-            let point = point(px(x_at(index)), px(y_at(*value)));
-            if drawing {
-                line.line_to(point);
-            } else {
-                line.move_to(point);
-                drawing = true;
-            }
-        } else {
-            drawing = false;
-        }
-    }
-    if let Ok(path) = line.build() {
-        window.paint_path(path, rgba(0x2f5a44ee));
-    }
-
-    for &(index, color) in marks {
+    // Coloured dots on inaccuracies, mistakes, and blunders.
+    for &(ply, color) in marks {
         let Some(color) = color else { continue };
-        let Some(Some(value)) = values.get(index) else {
+        let Some(Some(value)) = values.get(ply) else {
             continue;
         };
-        let center_x = x_at(index);
-        let center_y = y_at(*value);
-        let vertices = (0..12)
+        let cx = x_at(ply);
+        let cy = y_at(*value);
+        let vertices: Vec<_> = (0..12)
             .map(|step| {
                 let angle = std::f32::consts::TAU * step as f32 / 12.0;
-                point(
-                    px(center_x + angle.cos() * 4.5),
-                    px(center_y + angle.sin() * 4.5),
-                )
+                point(px(cx + angle.cos() * 4.2), px(cy + angle.sin() * 4.2))
             })
-            .collect::<Vec<_>>();
+            .collect();
         let mut dot = PathBuilder::fill();
         dot.add_polygon(&vertices, true);
         if let Ok(path) = dot.build() {

@@ -1,4 +1,7 @@
-use super::{AppPage, ReviewApp, analysis, board::piece_token, move_label_icon, theme};
+use super::{
+    AppPage, ReviewApp, analysis, board::piece_token, move_label_icon, move_label_square_color,
+    theme,
+};
 use crate::{
     accuracy::GameAccuracy,
     chess_com::{self, DashboardPayload, PlayerProfile, RecentGame},
@@ -8,9 +11,9 @@ use crate::{
 };
 use chess::{Color, Piece};
 use gpui::{
-    Bounds, Context, Image, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    PathBuilder, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    img, point, px, relative, rgb, rgba,
+    Context, Image, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathBuilder,
+    SharedString, StatefulInteractiveElement, Styled, canvas, div, img, point, px, relative, rgb,
+    rgba,
 };
 use std::{
     collections::HashMap,
@@ -33,6 +36,7 @@ pub(super) struct PlayerErrorCounts {
 #[derive(Clone, Debug)]
 pub(super) struct DashboardGameAnalysis {
     pub results: Vec<Option<engine::Analysis>>,
+    pub marks: Vec<(usize, Option<u32>)>,
     pub progress: Option<(usize, usize)>,
     pub completed: bool,
     pub error: Option<String>,
@@ -48,8 +52,10 @@ impl DashboardGameAnalysis {
             results.iter().cloned().map(Some).collect();
         let accuracy = analysis::calculate_game_accuracy(game, &results);
         let (white_counts, black_counts) = count_errors(game, &opt_results);
+        let marks = collect_error_marks(game, &opt_results);
         Self {
             results: opt_results,
+            marks,
             progress: None,
             completed: true,
             error: None,
@@ -72,6 +78,7 @@ pub(super) struct DashboardState {
     pub games: Vec<RecentGame>,
     pub selected_game_id: Option<String>,
     pub graph_mode: GraphMode,
+    pub hovered_graph_ply: Option<usize>,
     pub analyses: HashMap<String, DashboardGameAnalysis>,
     pub status_notice: Option<String>,
 }
@@ -89,6 +96,7 @@ impl Default for DashboardState {
             games: Vec::new(),
             selected_game_id: None,
             graph_mode: GraphMode::Evaluation,
+            hovered_graph_ply: None,
             analyses: HashMap::new(),
             status_notice: None,
         }
@@ -275,6 +283,7 @@ impl ReviewApp {
                 game_id,
                 DashboardGameAnalysis {
                     results: Vec::new(),
+                    marks: Vec::new(),
                     progress: None,
                     completed: false,
                     error: Some(reason),
@@ -1076,44 +1085,80 @@ impl ReviewApp {
                 st.results
                     .iter()
                     .map(|entry| {
-                        entry.as_ref().map(|a| match graph_mode {
-                            GraphMode::Evaluation => eval_to_graph_unit(a),
-                            GraphMode::WinProbability => a.white_advantage(),
-                        })
+                        entry.as_ref().map(|a| super::panels::compressed_eval_unit(a))
                     })
                     .collect()
             })
             .unwrap_or_default();
 
-        let total_plies = graph_values.len().saturating_sub(1);
+        let num_points = graph_values.len();
+        let total_plies = num_points.saturating_sub(1);
+        let graph_marks = analysis_state
+            .map(|st| st.marks.clone())
+            .unwrap_or_default();
         let graph_canvas = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                paint_dashboard_graph(bounds, window, &graph_values);
+                super::panels::paint_evaluation_graph(bounds, window, &graph_values, &graph_marks);
             },
         )
+        .absolute()
+        .top_0()
+        .left_0()
         .size_full();
 
-        let y_labels: [&'static str; 7] = match graph_mode {
-            GraphMode::Evaluation => ["+6.0", "+4.0", "+2.0", "0.0", "-2.0", "-4.0", "-6.0"],
-            GraphMode::WinProbability => ["100%", "83%", "67%", "50%", "33%", "17%", "0%"],
+        let mut hit_strips = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0();
+        for ply in 0..num_points {
+            let (start, end) = super::panels::eval_graph_hit_range(ply, total_plies);
+            hit_strips = hit_strips.child(
+                div()
+                    .id(SharedString::from(format!("dash-graph-ply-{ply}")))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(start))
+                    .w(relative((end - start).max(0.0)))
+                    .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if app.dashboard.hovered_graph_ply != Some(ply) {
+                                app.dashboard.hovered_graph_ply = Some(ply);
+                                cx.notify();
+                            }
+                        } else if app.dashboard.hovered_graph_ply == Some(ply) {
+                            app.dashboard.hovered_graph_ply = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+
+        let hover_tooltip = self.dashboard.hovered_graph_ply.and_then(|ply| {
+            let entry = analysis_state?.results.get(ply)?.as_ref()?;
+            let score_text = match graph_mode {
+                GraphMode::Evaluation => super::panels::real_eval_label(entry),
+                GraphMode::WinProbability => {
+                    let pct = (super::panels::compressed_eval_unit(entry) * 100.0).round();
+                    format!("{pct:.0}%")
+                }
+            };
+            let move_text = if ply == 0 {
+                "Start".to_string()
+            } else {
+                format!("Move {}", (ply + 1) / 2)
+            };
+            Some(format!("{move_text} · {score_text}"))
+        });
+
+        let y_labels: [&'static str; 3] = match graph_mode {
+            GraphMode::Evaluation => ["W", "0", "B"],
+            GraphMode::WinProbability => ["100%", "50%", "0%"],
         };
-        let total_moves = (total_plies + 1) / 2;
-        let tick_labels: Vec<String> = if total_moves == 0 {
-            Vec::new()
-        } else if total_moves <= 10 {
-            vec!["1".into(), format!("{total_moves}")]
-        } else {
-            let step = (total_moves / 6).max(1);
-            let mut ticks = vec!["1".to_string()];
-            let mut cur = step * 1;
-            while cur + step / 2 < total_moves {
-                ticks.push(format!("{}", (cur / 5).max(1) * 5));
-                cur += step;
-            }
-            ticks.push(format!("{total_moves}"));
-            ticks
-        };
+        let ticks = super::panels::x_axis_move_ticks(total_plies);
 
         let (white_counts, black_counts) = analysis_state
             .map(|s| (s.white_counts.clone(), s.black_counts.clone()))
@@ -1242,12 +1287,36 @@ impl ReviewApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(match graph_mode {
-                                        GraphMode::Evaluation => "Evaluation (White)",
-                                        GraphMode::WinProbability => "Win Probability (White)",
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(match graph_mode {
+                                                GraphMode::Evaluation => "Evaluation (White)",
+                                                GraphMode::WinProbability => {
+                                                    "Win Probability (White)"
+                                                }
+                                            }),
+                                    )
+                                    .child(if let Some(tip) = hover_tooltip {
+                                        div()
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(rgb(theme::ROW_ALT))
+                                            .border_1()
+                                            .border_color(rgb(theme::CARD_BORDER))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(tip)
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
                                     }),
                             )
                             .child(
@@ -1302,28 +1371,38 @@ impl ReviewApp {
                                     )
                                     .child(
                                         div()
+                                            .relative()
                                             .flex_1()
                                             .min_w(px(0.0))
                                             .h_full()
                                             .rounded_lg()
-                                            .bg(rgb(theme::ROW_ALT))
+                                            .overflow_hidden()
+                                            .bg(rgb(theme::GRAPH_BG))
                                             .border_1()
                                             .border_color(rgb(theme::CARD_DIVIDER))
-                                            .child(graph_canvas),
+                                            .child(graph_canvas)
+                                            .child(hit_strips),
                                     ),
                             )
-                            .child(if !tick_labels.is_empty() {
-                                div()
-                                    .pl(px(44.0))
-                                    .flex()
-                                    .justify_between()
-                                    .children(tick_labels.into_iter().map(|t| {
+                            .child(if total_plies > 0 {
+                                let mut axis = div()
+                                    .ml(px(44.0))
+                                    .relative()
+                                    .h(px(14.0));
+                                for (ply, label) in ticks {
+                                    let frac = super::panels::eval_graph_x_frac(ply, total_plies);
+                                    axis = axis.child(
                                         div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(relative(frac))
+                                            .ml(px(if frac > 0.9 { -14.0 } else { -4.0 }))
                                             .text_xs()
                                             .text_color(rgb(theme::TEXT_MUTED))
-                                            .child(t)
-                                    }))
-                                    .into_any_element()
+                                            .child(label),
+                                    );
+                                }
+                                axis.into_any_element()
                             } else {
                                 div().into_any_element()
                             }),
@@ -1758,80 +1837,21 @@ fn count_errors(
     (white, black)
 }
 
-/// Maps a Stockfish analysis to `[0.0, 1.0]` clamped to `[-6.0, +6.0]` pawns.
-fn eval_to_graph_unit(analysis: &engine::Analysis) -> f32 {
-    if let Some(terminal) = analysis.terminal {
-        return match terminal {
-            engine::TerminalResult::WhiteWins => 1.0,
-            engine::TerminalResult::BlackWins => 0.0,
-            engine::TerminalResult::Draw => 0.5,
-        };
-    }
-    if let Some(mate) = analysis.white_mate_in {
-        return if mate > 0 { 1.0 } else { 0.0 };
-    }
-    let pawns = analysis.white_score_cp.unwrap_or(0) as f32 / 100.0;
-    ((pawns.clamp(-6.0, 6.0) + 6.0) / 12.0).clamp(0.0, 1.0)
-}
-
-fn paint_dashboard_graph(bounds: Bounds<Pixels>, window: &mut Window, values: &[Option<f32>]) {
-    let left = bounds.origin.x.as_f32() + 4.0;
-    let top = bounds.origin.y.as_f32() + 6.0;
-    let width = (bounds.size.width.as_f32() - 8.0).max(1.0);
-    let height = (bounds.size.height.as_f32() - 12.0).max(1.0);
-
-    let y_at = |u: f32| top + height * (1.0 - u.clamp(0.0, 1.0));
-    for step in 0..=6 {
-        let u = step as f32 / 6.0;
-        let y = y_at(u);
-        let mut grid = PathBuilder::stroke(px(if step == 3 { 1.4 } else { 1.0 }));
-        grid.move_to(point(px(left), px(y)));
-        grid.line_to(point(px(left + width), px(y)));
-        if let Ok(path) = grid.build() {
-            window.paint_path(
-                path,
-                rgba(if step == 3 {
-                    0x6c7f7288
-                } else {
-                    theme::GRAPH_GRID
-                }),
-            );
-        }
-    }
-
-    if values.len() < 2 {
-        return;
-    }
-    let x_at = |idx: usize| left + width * idx as f32 / (values.len() - 1) as f32;
-    let mid_y = y_at(0.5);
-
-    let pts: Vec<(f32, f32)> = values
-        .iter()
+fn collect_error_marks(
+    game: &Game,
+    analyses: &[Option<engine::Analysis>],
+) -> Vec<(usize, Option<u32>)> {
+    let assessments = move_labels::assess_game(&game.moves, &game.positions, analyses);
+    assessments
+        .into_iter()
         .enumerate()
-        .filter_map(|(i, v)| v.map(|u| (x_at(i), y_at(u))))
-        .collect();
-    if pts.len() < 2 {
-        return;
-    }
-
-    let mut area = PathBuilder::fill();
-    let mut poly = Vec::with_capacity(pts.len() + 2);
-    poly.push(point(px(pts[0].0), px(mid_y)));
-    for &(x, y) in &pts {
-        poly.push(point(px(x), px(y)));
-    }
-    poly.push(point(px(pts[pts.len() - 1].0), px(mid_y)));
-    area.add_polygon(&poly, true);
-    if let Ok(path) = area.build() {
-        window.paint_path(path, rgba(theme::GRAPH_FILL));
-    }
-
-    let mut line = PathBuilder::stroke(px(2.4));
-    line.move_to(point(px(pts[0].0), px(pts[0].1)));
-    for &(x, y) in &pts[1..] {
-        line.line_to(point(px(x), px(y)));
-    }
-    if let Ok(path) = line.build() {
-        window.paint_path(path, rgba(theme::GRAPH_LINE << 8 | 0xff));
-    }
+        .filter_map(|(index, assessment)| {
+            let label = assessment?.label;
+            matches!(
+                label,
+                MoveLabel::Inaccuracy | MoveLabel::Mistake | MoveLabel::Blunder
+            )
+            .then_some((index + 1, Some(move_label_square_color(label))))
+        })
+        .collect()
 }
