@@ -399,19 +399,6 @@ impl ReviewApp {
             .map_or(0.5, engine::Analysis::white_advantage)
     }
 
-    pub(super) fn toggle_live_analysis(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.live_analysis_enabled == enabled {
-            return;
-        }
-        self.live_analysis_enabled = enabled;
-        self.cancel_live_analysis();
-        self.live_analysis_error = None;
-        if enabled {
-            self.start_live_analysis(cx);
-        }
-        cx.notify();
-    }
-
     pub(super) fn navigate_to(&mut self, ply: usize, cx: &mut Context<Self>) {
         let next_ply = ply.min(self.game.moves.len());
         if next_ply == self.current_ply && self.active_variation.is_none() {
@@ -719,7 +706,7 @@ pub fn run() {
                         active_analysis_run_id: None,
                         analysis_cancel: None,
                         has_game_analysis: false,
-                        live_analysis_enabled: false,
+                        live_analysis_enabled: true,
                         live_analysis_cancel: None,
                         active_live_run_id: None,
                         live_analysis_error: None,

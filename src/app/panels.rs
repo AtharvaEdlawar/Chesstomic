@@ -578,6 +578,9 @@ impl ReviewApp {
                         |app, cx| {
                             app.active_page = super::AppPage::Analysis;
                             app.dashboard.input_focused = false;
+                            if app.live_analysis_enabled {
+                                app.start_live_analysis(cx);
+                            }
                             cx.notify();
                         },
                     )),
@@ -648,7 +651,6 @@ impl ReviewApp {
         pgn_label: Option<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let live_on = self.live_analysis_enabled;
         let analyzing = self.active_analysis_run_id.is_some();
 
         let mut bar = div()
@@ -703,17 +705,6 @@ impl ReviewApp {
             .child(toolbar_button("Paste PGN", "paste-pgn", false, cx, |app, cx| {
                 app.paste_pgn(cx)
             }))
-            .child(toolbar_button(
-                if live_on {
-                    "Live analysis: On"
-                } else {
-                    "Live analysis: Off"
-                },
-                "live-analysis-toggle",
-                live_on,
-                cx,
-                move |app, cx| app.toggle_live_analysis(!live_on, cx),
-            ))
             .child(toolbar_button(
                 "Choose engine",
                 "choose-engine",
