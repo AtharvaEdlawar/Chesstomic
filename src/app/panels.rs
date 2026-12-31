@@ -527,27 +527,10 @@ impl ReviewApp {
         button.into_any_element()
     }
 
-    pub(super) fn sidebar(
-        &self,
-        sidebar_width: f32,
-        pgn_label: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let live_on = self.live_analysis_enabled;
-        let analyzing = self.active_analysis_run_id.is_some();
-
-        let mut sidebar = div()
-            .flex_shrink_0()
-            .w(px(sidebar_width))
-            .h_full()
-            .px_4()
-            .py_5()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .bg(rgb(theme::SIDEBAR_BG))
-            .border_r_1()
-            .border_color(rgb(theme::SIDEBAR_BORDER));
+    pub(super) fn sidebar(&self, sidebar_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_dashboard = self.active_page == super::AppPage::Dashboard;
+        let on_analysis = self.active_page == super::AppPage::Analysis;
+        let engine_ready = self.engine_path.is_some();
 
         let top = div()
             .flex()
@@ -576,90 +559,180 @@ impl ReviewApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("GAME"),
-                    )
-                    .child(
-                        self.sidebar_button("Open PGN", "open-pgn", false, cx, |app, cx| {
-                            app.open_pgn(cx)
-                        }),
-                    )
-                    .child(
-                        self.sidebar_button("Paste PGN", "paste-pgn", false, cx, |app, cx| {
-                            app.paste_pgn(cx)
-                        }),
-                    ),
-            )
+                    .child(self.sidebar_button(
+                        "Dashboard",
+                        "nav-dashboard",
+                        on_dashboard,
+                        cx,
+                        |app, cx| {
+                            app.active_page = super::AppPage::Dashboard;
+                            app.refresh_dashboard_cached_analyses();
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.sidebar_button(
+                        "Analysis",
+                        "nav-analysis",
+                        on_analysis,
+                        cx,
+                        |app, cx| {
+                            app.active_page = super::AppPage::Analysis;
+                            app.dashboard.input_focused = false;
+                            cx.notify();
+                        },
+                    )),
+            );
+
+        let engine_footer = div()
+            .id("sidebar-engine-status")
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(rgb(theme::SIDEBAR_HOVER))
+            .border_1()
+            .border_color(rgb(theme::SIDEBAR_BORDER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::SIDEBAR_ACTIVE)))
+            .on_click(cx.listener(|app, _, _, cx| app.choose_engine(cx)))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(rgb(theme::SIDEBAR_BORDER))
+                    .min_w(px(0.0))
                     .child(
                         div()
-                            .px_2()
-                            .pb_1()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("ENGINE"),
+                            .text_color(rgb(theme::SIDEBAR_TEXT))
+                            .truncate()
+                            .child("Engine (Stockfish)"),
                     )
-                    .child(self.sidebar_button(
-                        if live_on {
-                            "Live analysis: On"
-                        } else {
-                            "Live analysis: Off"
-                        },
-                        "live-analysis-toggle",
-                        live_on,
-                        cx,
-                        move |app, cx| app.toggle_live_analysis(!live_on, cx),
-                    ))
-                    .child(if analyzing {
-                        self.sidebar_button(
-                            "Cancel analysis",
-                            "cancel-analysis",
-                            true,
-                            cx,
-                            |app, cx| app.cancel_analysis(cx),
-                        )
-                        .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    })
-                    .child(self.sidebar_button(
-                        "Choose engine",
-                        "choose-engine",
-                        false,
-                        cx,
-                        |app, cx| app.choose_engine(cx),
-                    )),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::SIDEBAR_MUTED))
+                            .child(if engine_ready { "Ready" } else { "Not found" }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .rounded_full()
+                    .bg(rgb(if engine_ready { 0x62b86d } else { 0xd9756c })),
             );
 
-        sidebar = sidebar.child(top);
-        if let Some(filename) = pgn_label {
-            sidebar = sidebar.child(
+        div()
+            .flex_shrink_0()
+            .w(px(sidebar_width))
+            .h_full()
+            .px_4()
+            .py_5()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .bg(rgb(theme::SIDEBAR_BG))
+            .border_r_1()
+            .border_color(rgb(theme::SIDEBAR_BORDER))
+            .child(top)
+            .child(engine_footer)
+    }
+
+    pub(super) fn analysis_toolbar(
+        &self,
+        pgn_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let live_on = self.live_analysis_enabled;
+        let analyzing = self.active_analysis_run_id.is_some();
+
+        let mut bar = div()
+            .flex_shrink_0()
+            .w_full()
+            .px_6()
+            .py_3()
+            .bg(rgb(theme::CARD_BG))
+            .border_b_1()
+            .border_color(rgb(theme::CARD_DIVIDER))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
                 div()
-                    .px_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(rgb(theme::SIDEBAR_BORDER))
-                    .text_xs()
-                    .text_color(rgb(theme::SIDEBAR_MUTED))
-                    .truncate()
-                    .child(filename),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("Analysis"),
+                    )
+                    .child(if let Some(filename) = pgn_label {
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_sm()
+                            .bg(rgb(theme::ROW_ALT))
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .truncate()
+                            .child(filename)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
             );
+
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(toolbar_button("Open PGN", "open-pgn", false, cx, |app, cx| {
+                app.open_pgn(cx)
+            }))
+            .child(toolbar_button("Paste PGN", "paste-pgn", false, cx, |app, cx| {
+                app.paste_pgn(cx)
+            }))
+            .child(toolbar_button(
+                if live_on {
+                    "Live analysis: On"
+                } else {
+                    "Live analysis: Off"
+                },
+                "live-analysis-toggle",
+                live_on,
+                cx,
+                move |app, cx| app.toggle_live_analysis(!live_on, cx),
+            ))
+            .child(toolbar_button(
+                "Choose engine",
+                "choose-engine",
+                false,
+                cx,
+                |app, cx| app.choose_engine(cx),
+            ));
+
+        if analyzing {
+            controls = controls.child(toolbar_button(
+                "Cancel analysis",
+                "cancel-analysis",
+                true,
+                cx,
+                |app, cx| app.cancel_analysis(cx),
+            ));
         }
-        sidebar
+        bar = bar.child(controls);
+        bar
     }
 
     fn sidebar_button<F>(
@@ -1655,6 +1728,45 @@ fn move_label_name(label: MoveLabel) -> &'static str {
         MoveLabel::Miss => "Miss",
         MoveLabel::Blunder => "Blunder",
     }
+}
+
+fn toolbar_button<F>(
+    label: &'static str,
+    id: &'static str,
+    active: bool,
+    cx: &mut Context<ReviewApp>,
+    action: F,
+) -> impl IntoElement
+where
+    F: Fn(&mut ReviewApp, &mut Context<ReviewApp>) + 'static,
+{
+    div()
+        .id(id)
+        .px_3()
+        .py(px(5.0))
+        .rounded_md()
+        .bg(rgb(if active {
+            theme::ACCENT
+        } else {
+            theme::SURFACE_MUTED
+        }))
+        .hover(|style| {
+            style.bg(rgb(if active {
+                theme::ACCENT_HOVER
+            } else {
+                theme::SURFACE_HOVER
+            }))
+        })
+        .text_color(rgb(if active {
+            theme::ACCENT_TEXT
+        } else {
+            theme::TEXT_PRIMARY
+        }))
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .on_click(cx.listener(move |app, _, _, cx| action(app, cx)))
+        .child(label)
 }
 
 fn eval_label_top(white_advantage: f32, bar_height: f32) -> f32 {

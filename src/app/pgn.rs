@@ -32,7 +32,12 @@ impl ReviewApp {
         self.load_pgn_text(&text, None, cx);
     }
 
-    fn load_pgn_text(&mut self, text: &str, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn load_pgn_text(
+        &mut self,
+        text: &str,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         match Game::parse_pgn(text) {
             Ok(game) => {
                 self.pending_promotion = None;

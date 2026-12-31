@@ -407,7 +407,7 @@ fn analysis_cache_path(key: &str) -> Option<PathBuf> {
     )
 }
 
-fn save_cached_analysis(key: &str, results: &[engine::Analysis]) {
+pub(super) fn save_cached_analysis(key: &str, results: &[engine::Analysis]) {
     let Some(path) = analysis_cache_path(key) else {
         return;
     };
@@ -535,7 +535,7 @@ fn accepts_live_analysis_update(
     active_run_id == Some(update_run_id) && current_target == update_target
 }
 
-fn analysis_positions(game: &Game) -> Vec<engine::Position> {
+pub(super) fn analysis_positions(game: &Game) -> Vec<engine::Position> {
     let starting_fen = game.positions[0].to_string();
     (0..game.positions.len())
         .map(|ply| engine::Position {

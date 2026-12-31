@@ -1,6 +1,7 @@
 mod analysis;
 mod arrows;
 mod board;
+mod dashboard;
 mod panels;
 mod pgn;
 mod theme;
@@ -26,7 +27,15 @@ use std::sync::{Arc, atomic::AtomicBool};
 const MAX_BOARD_SIZE: f32 = 760.0;
 const MIN_BOARD_SIZE: f32 = 220.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppPage {
+    Dashboard,
+    Analysis,
+}
+
 struct ReviewApp {
+    active_page: AppPage,
+    dashboard: dashboard::DashboardState,
     game: Game,
     focus_handle: FocusHandle,
     current_ply: usize,
@@ -124,6 +133,44 @@ impl Render for ReviewApp {
                 .child(self.player_bar(&self.game.white, Color::White, &material, board_size)),
         );
 
+        let main_content = match self.active_page {
+            AppPage::Dashboard => self.dashboard_view(cx).into_any_element(),
+            AppPage::Analysis => div()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .child(self.analysis_toolbar(pgn_label, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex()
+                        .gap_6()
+                        .p_6()
+                        .child(board_area)
+                        .child(
+                            div()
+                                .id("right-review-panel")
+                                .flex_shrink_0()
+                                .w(px(right_panel_width))
+                                .h_full()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(if self.review_mode {
+                                    self.review_panel(move_label, cx).into_any_element()
+                                } else {
+                                    self.summary_panel(cx).into_any_element()
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        };
+
         div()
             .size_full()
             .relative()
@@ -131,6 +178,14 @@ impl Render for ReviewApp {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
                 if !app.focus_handle.is_focused(window) {
+                    return;
+                }
+                if app.active_page == AppPage::Dashboard && app.handle_dashboard_key(event, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if app.active_page != AppPage::Analysis {
                     return;
                 }
                 let direction = match event.keystroke.key.as_str() {
@@ -157,33 +212,8 @@ impl Render for ReviewApp {
                 MouseButton::Right,
                 cx.listener(|app, _, _, cx| app.clear_arrow_drag_if_active(cx)),
             )
-            .child(self.sidebar(sidebar_width, pgn_label, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .flex()
-                    .gap_6()
-                    .p_6()
-                    .child(board_area)
-                    .child(
-                        div()
-                            .id("right-review-panel")
-                            .flex_shrink_0()
-                            .w(px(right_panel_width))
-                            .h_full()
-                            .min_h(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(if self.review_mode {
-                                self.review_panel(move_label, cx).into_any_element()
-                            } else {
-                                self.summary_panel(cx).into_any_element()
-                            }),
-                    ),
-            )
+            .child(self.sidebar(sidebar_width, cx))
+            .child(main_content)
             .child(self.drag_overlay(piece_size))
     }
 }
@@ -593,7 +623,7 @@ fn responsive_board_size(
 ) -> f32 {
     let available_width =
         (viewport_width - sidebar_width - panel_width - 120.0).max(MIN_BOARD_SIZE);
-    let available_height = (viewport_height - 140.0).max(MIN_BOARD_SIZE);
+    let available_height = (viewport_height - 196.0).max(MIN_BOARD_SIZE);
     available_width.min(available_height).min(MAX_BOARD_SIZE)
 }
 
@@ -660,6 +690,8 @@ pub fn run() {
                 },
                 move |window, cx| {
                     let app = cx.new(move |cx| ReviewApp {
+                        active_page: AppPage::Dashboard,
+                        dashboard: dashboard::DashboardState::default(),
                         game: Game::start_position(),
                         focus_handle: cx.focus_handle(),
                         current_ply: 0,
