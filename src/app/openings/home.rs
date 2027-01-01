@@ -1,4 +1,4 @@
-use super::{HomeFilter, color_label, widgets::progress_ring, widgets::progress_ring_sized};
+use super::{HomeFilter, TrainerScreen, color_label, widgets::progress_ring, widgets::progress_ring_sized};
 use crate::{
     app::{ReviewApp, board::piece_token, theme},
     opening_trainer::{OpeningLine, OpeningTree, POPULAR_OPENINGS},
@@ -396,6 +396,7 @@ impl ReviewApp {
         // 3. Hero "Up next — continue where you left off" banner (when user has started openings).
         let hero_card = started.first().map(|top| {
             let family = top.family.clone();
+            let tree_family = family.clone();
             let toggle_family = family.clone();
             let pct = if top.total == 0 {
                 0.0
@@ -526,6 +527,28 @@ impl ReviewApp {
                         )
                         .child(
                             div()
+                                .id("ot-hero-tree")
+                                .px_4()
+                                .py(px(10.0))
+                                .rounded_xl()
+                                .bg(rgb(theme::ROW_ALT))
+                                .border_1()
+                                .border_color(rgb(theme::CARD_BORDER))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::SAGE_SOFT))
+                                        .border_color(rgb(theme::SAGE_SELECTED_BORDER))
+                                })
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ACCENT))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.open_opening_tree(&tree_family, TrainerScreen::Home, None, cx);
+                                }))
+                                .child("View Variations"),
+                        )
+                        .child(
+                            div()
                                 .id("ot-hero-continue")
                                 .px_6()
                                 .py(px(10.0))
@@ -550,6 +573,7 @@ impl ReviewApp {
             for summary in &started {
                 let family = summary.family.clone();
                 let click_family = family.clone();
+                let tree_family = family.clone();
                 let toggle_family = family.clone();
                 let pct = if summary.total == 0 {
                     0.0
@@ -698,10 +722,39 @@ impl ReviewApp {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(rgb(theme::ACCENT))
-                                        .child("Continue →"),
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("ot-prog-tree-{tree_family}")))
+                                                .px_2()
+                                                .py(px(4.0))
+                                                .rounded_md()
+                                                .bg(rgb(theme::ROW_ALT))
+                                                .hover(|s| s.bg(rgb(theme::SAGE_SOFT)))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    app.open_opening_tree(
+                                                        &tree_family,
+                                                        TrainerScreen::Home,
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("View Variations"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(theme::ACCENT))
+                                                .child("Continue →"),
+                                        ),
                                 ),
                         ),
                 );
@@ -819,6 +872,7 @@ impl ReviewApp {
             for info in shown {
                 let family = info.family.clone();
                 let click_family = family.clone();
+                let tree_family = family.clone();
                 let color = self.openings.progress.preferred_color(&family);
                 let started_info = started_map.get(family.as_str()).copied();
                 let pct = started_info
@@ -925,9 +979,34 @@ impl ReviewApp {
                             )
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::ACCENT))
-                                    .child("Resume →"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("ot-browse-tree-{tree_family}")))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .hover(|s| s.text_color(rgb(theme::ACCENT)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.open_opening_tree(
+                                                    &tree_family,
+                                                    TrainerScreen::Home,
+                                                    None,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("View Variations"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::ACCENT))
+                                            .child("Resume →"),
+                                    ),
                             ),
                     );
                 } else {
@@ -948,9 +1027,34 @@ impl ReviewApp {
                             )
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::ACCENT))
-                                    .child("Start →"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("ot-browse-tree-{tree_family}")))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .hover(|s| s.text_color(rgb(theme::ACCENT)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.open_opening_tree(
+                                                    &tree_family,
+                                                    TrainerScreen::Home,
+                                                    None,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("View Variations"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::ACCENT))
+                                            .child("Start →"),
+                                    ),
                             ),
                     );
                 }

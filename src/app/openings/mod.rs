@@ -1,6 +1,7 @@
 mod explore;
 mod home;
 mod lesson;
+mod tree;
 mod widgets;
 
 use super::{
@@ -35,9 +36,10 @@ const MISTAKE_DISPLAY_MS: u64 = 1000;
 const GOOD_MOVE_MAX_CP_LOSS: i32 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrainerScreen {
+pub(super) enum TrainerScreen {
     Home,
     Lesson,
+    Tree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +104,16 @@ pub(super) struct OpeningTrainerState {
     pub session: TrainerSession,
     screen: TrainerScreen,
     active_family: Option<String>,
+    tree_family: Option<String>,
+    tree_selected_line_id: Option<String>,
+    tree_return_to: TrainerScreen,
+    cached_tree: Option<tree::CachedVariationTree>,
+    tree_pan_x: f32,
+    tree_pan_y: f32,
+    tree_zoom: f32,
+    tree_dragging: bool,
+    tree_drag_last: Option<Point<Pixels>>,
+    tree_canvas_bounds: Arc<std::sync::Mutex<(f32, f32, f32, f32)>>,
     pub search_query: String,
     pub search_focused: bool,
     home_filter: HomeFilter,
@@ -146,6 +158,16 @@ impl Default for OpeningTrainerState {
             session: TrainerSession::default(),
             screen: TrainerScreen::Home,
             active_family: None,
+            tree_family: None,
+            tree_selected_line_id: None,
+            tree_return_to: TrainerScreen::Home,
+            cached_tree: None,
+            tree_pan_x: 24.0,
+            tree_pan_y: 24.0,
+            tree_zoom: 1.0,
+            tree_dragging: false,
+            tree_drag_last: None,
+            tree_canvas_bounds: Arc::new(std::sync::Mutex::new((220.0, 108.0, 1000.0, 600.0))),
             search_query: String::new(),
             search_focused: false,
             home_filter: HomeFilter::All,
@@ -305,6 +327,120 @@ impl ReviewApp {
     pub(super) fn set_home_filter(&mut self, filter: HomeFilter, cx: &mut Context<Self>) {
         self.openings.home_filter = filter;
         self.openings.home_show_all = false;
+        cx.notify();
+    }
+
+    pub(super) fn open_opening_tree(
+        &mut self,
+        family: &str,
+        return_to: TrainerScreen,
+        highlight_line_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let color = self.openings.progress.preferred_color(family);
+        let lines = self.openings.tree.lines_in_family(family);
+        let active_line_id = highlight_line_id
+            .filter(|id| lines.iter().any(|l| l.id == *id))
+            .or_else(|| {
+                self.openings
+                    .session
+                    .line_id
+                    .clone()
+                    .filter(|id| lines.iter().any(|l| l.id == *id))
+            })
+            .or_else(|| {
+                self.openings
+                    .tree
+                    .next_line_in_family(family, None, color, &self.openings.progress)
+                    .map(|l| l.id.clone())
+            });
+        let cached = tree::build_cached_tree(
+            family,
+            lines,
+            color,
+            &self.openings.progress,
+            active_line_id.as_deref(),
+        );
+        self.openings.menu_open = false;
+        self.openings.search_focused = false;
+        self.openings.tree_family = Some(family.to_string());
+        self.openings.tree_return_to = return_to;
+        self.openings.tree_selected_line_id = active_line_id;
+        self.openings.cached_tree = Some(cached);
+        self.openings.tree_pan_x = 24.0;
+        self.openings.tree_pan_y = 24.0;
+        self.openings.tree_zoom = 1.0;
+        self.openings.tree_dragging = false;
+        self.openings.tree_drag_last = None;
+        self.openings.screen = TrainerScreen::Tree;
+        cx.notify();
+    }
+
+    pub(super) fn begin_tree_pan(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.openings.tree_dragging = true;
+        self.openings.tree_drag_last = Some(position);
+        cx.notify();
+    }
+
+    pub(super) fn update_tree_pan(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.openings.tree_dragging {
+            return;
+        }
+        if let Some(last) = self.openings.tree_drag_last {
+            let dx = (position.x - last.x).as_f32();
+            let dy = (position.y - last.y).as_f32();
+            if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                self.openings.tree_pan_x += dx;
+                self.openings.tree_pan_y += dy;
+                self.openings.tree_drag_last = Some(position);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn end_tree_pan(&mut self, cx: &mut Context<Self>) {
+        if self.openings.tree_dragging {
+            self.openings.tree_dragging = false;
+            self.openings.tree_drag_last = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn zoom_tree_at(
+        &mut self,
+        position: Point<Pixels>,
+        factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let old_zoom = self.openings.tree_zoom;
+        let new_zoom = (old_zoom * factor).clamp(0.30, 2.0);
+        if (new_zoom - old_zoom).abs() < 0.001 {
+            return;
+        }
+        let (ox, oy) = self
+            .openings
+            .tree_canvas_bounds
+            .lock()
+            .map(|b| (b.0, b.1))
+            .unwrap_or((220.0, 108.0));
+        let local_x = position.x.as_f32() - ox;
+        let local_y = position.y.as_f32() - oy;
+        let world_x = (local_x - self.openings.tree_pan_x) / old_zoom;
+        let world_y = (local_y - self.openings.tree_pan_y) / old_zoom;
+        self.openings.tree_zoom = new_zoom;
+        self.openings.tree_pan_x = local_x - world_x * new_zoom;
+        self.openings.tree_pan_y = local_y - world_y * new_zoom;
+        cx.notify();
+    }
+
+    pub(super) fn close_opening_tree(&mut self, cx: &mut Context<Self>) {
+        self.openings.screen = if self.openings.tree_return_to == TrainerScreen::Lesson
+            && self.openings.current_line().is_some()
+        {
+            TrainerScreen::Lesson
+        } else {
+            TrainerScreen::Home
+        };
         cx.notify();
     }
 
@@ -1168,6 +1304,7 @@ impl ReviewApp {
             TrainerScreen::Lesson => self
                 .openings_lesson_view(board_size, right_width, cx)
                 .into_any_element(),
+            TrainerScreen::Tree => self.openings_tree_view(cx).into_any_element(),
         }
     }
 

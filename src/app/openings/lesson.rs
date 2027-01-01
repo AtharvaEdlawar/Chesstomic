@@ -1,5 +1,5 @@
 use super::{
-    MOVE_ANIM_MS, color_label, square_top_left,
+    MOVE_ANIM_MS, TrainerScreen, color_label, square_top_left,
     widgets::{menu_item, side_dot_clone},
 };
 use crate::{
@@ -326,6 +326,13 @@ impl ReviewApp {
                     .shadow_lg()
                     .flex()
                     .flex_col()
+                    .child(menu_item("View Variations", "ot-menu-tree", cx, |app, cx| {
+                        if let Some(line) = app.openings.current_line() {
+                            let fam = line.family.clone();
+                            let lid = line.id.clone();
+                            app.open_opening_tree(&fam, TrainerScreen::Lesson, Some(lid), cx);
+                        }
+                    }))
                     .child(menu_item("Switch side", "ot-menu-switch", cx, |app, cx| {
                         app.switch_lesson_side(cx)
                     }))
@@ -381,6 +388,33 @@ impl ReviewApp {
                             }))
                             .child("← Back"),
                     )
+                    .child({
+                        let tree_family = line.family.clone();
+                        let tree_line_id = line.id.clone();
+                        div()
+                            .id("ot-lesson-tree-btn")
+                            .flex_shrink_0()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_lg()
+                            .bg(rgb(theme::SAGE_SOFT))
+                            .border_1()
+                            .border_color(rgb(theme::SAGE_SELECTED_BORDER))
+                            .hover(|s| s.bg(rgb(0xd4e7d2)))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ACCENT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.open_opening_tree(
+                                    &tree_family,
+                                    TrainerScreen::Lesson,
+                                    Some(tree_line_id.clone()),
+                                    cx,
+                                );
+                            }))
+                            .child("View Variations")
+                    })
                     .child(
                         div()
                             .flex()
