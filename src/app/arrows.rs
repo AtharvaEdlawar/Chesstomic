@@ -83,7 +83,7 @@ impl ReviewApp {
     }
 }
 
-fn parse_uci_move(value: &str) -> Option<(Square, Square)> {
+pub(super) fn parse_uci_move(value: &str) -> Option<(Square, Square)> {
     let bytes = value.as_bytes();
     if bytes.len() < 4 {
         return None;

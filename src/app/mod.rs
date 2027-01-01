@@ -141,7 +141,7 @@ impl Render for ReviewApp {
             .min(viewport_height - 130.0)
             .clamp(240.0, 680.0);
         let drag_piece_size = if self.active_page == AppPage::Openings {
-            lesson_board_size / 8.0 * 0.93
+            self.openings.lesson_board_size(lesson_board_size) / 8.0 * 0.93
         } else {
             piece_size
         };

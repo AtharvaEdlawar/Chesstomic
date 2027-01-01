@@ -1,25 +1,38 @@
 use super::{
-    ReviewApp, arrows::paint_arrow_oriented, blend_rgb, board::piece_token, move_sound, theme,
+    ReviewApp,
+    arrows::{paint_arrow_oriented, parse_uci_move},
+    blend_rgb,
+    board::piece_token,
+    move_sound, theme,
 };
 use crate::{
-    audio,
+    audio, engine, game,
     opening_trainer::{
         CLEAN_RUNS_TO_COMPLETE, MoveCheckResult, OpeningLine, OpeningTree, POPULAR_OPENINGS,
-        ProgressStore, TrainerMode, TrainerSession,
+        ProgressStore, TrainerMode, TrainerSession, uci_move,
     },
 };
-use chess::{ChessMove, Color, File, Piece, Rank, Square};
+use chess::{Board, ChessMove, Color, File, MoveGen, Piece, Rank, Square};
 use gpui::{
     Animation, AnimationExt, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, SharedString,
     StatefulInteractiveElement, Styled, canvas, div, ease_in_out, point, px, relative, rgb, rgba,
 };
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 const MOVE_ANIM_MS: u64 = 180;
 const OPPONENT_DELAY_MS: u64 = 380;
 const LEARN_TO_PRACTICE_DELAY_MS: u64 = 850;
-const FINISH_ADVANCE_DELAY_MS: u64 = 1150;
+const SINGLE_RUN_CELEBRATION_MS: u64 = 1100;
+const MASTERED_CELEBRATION_MS: u64 = 1400;
+const MISTAKE_DISPLAY_MS: u64 = 1000;
+const GOOD_MOVE_MAX_CP_LOSS: i32 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrainerScreen {
@@ -33,6 +46,80 @@ struct SlideAnimation {
     mv: ChessMove,
     piece: Piece,
     side: Color,
+    is_return: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CompletionOverlay {
+    id: u64,
+    variation_name: String,
+    mastered: bool,
+    clean_streak: u8,
+    next_action: CompletionNext,
+}
+
+#[derive(Clone, Debug)]
+enum CompletionNext {
+    RepeatPractice(&'static OpeningLine),
+    NextLine(&'static OpeningLine),
+    AllDone,
+}
+
+#[derive(Clone, Debug)]
+struct MistakeFlash {
+    id: u64,
+    mv: ChessMove,
+    source: Square,
+    dest: Square,
+    piece: Piece,
+    side: Color,
+    board_after: Board,
+    board_before: Board,
+    showing_on_board: bool, // true during ~1s red X display; false after sliding back
+}
+
+#[derive(Clone, Debug)]
+struct WhyExplanation {
+    loading: bool,
+    message: String,
+    reply_arrow: Option<(Square, Square)>,
+    is_good_move: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ExploreState {
+    origin_moves: Vec<ChessMove>,
+    origin_board: Board,
+    moves: Vec<ChessMove>,
+    positions: Vec<Board>,
+    selected_square: Option<Square>,
+}
+
+impl ExploreState {
+    fn current_board(&self) -> Board {
+        *self.positions.last().unwrap_or(&self.origin_board)
+    }
+
+    fn last_move(&self) -> Option<ChessMove> {
+        self.moves.last().copied()
+    }
+
+    fn full_path_uci(&self) -> String {
+        self.origin_moves
+            .iter()
+            .chain(self.moves.iter())
+            .map(uci_move)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn all_uci_moves(&self) -> Vec<String> {
+        self.origin_moves
+            .iter()
+            .chain(self.moves.iter())
+            .map(uci_move)
+            .collect()
+    }
 }
 
 pub(super) struct OpeningTrainerState {
@@ -49,8 +136,28 @@ pub(super) struct OpeningTrainerState {
     timer_epoch: u64,
     slide_anim: Option<SlideAnimation>,
     next_anim_id: u64,
-    status_override: Option<(String, bool)>, // (short instruction, is_error)
+    status_override: Option<(String, bool)>,
     opening_all_done: bool,
+
+    // 1. Completion overlay
+    completion_overlay: Option<CompletionOverlay>,
+
+    // 2. Live evaluation bar
+    show_eval_bar: bool,
+    lesson_eval: Option<engine::Analysis>,
+    lesson_eval_from: f32,
+    lesson_eval_anim_id: u64,
+    lesson_eval_run_id: u64,
+    lesson_eval_cancel: Option<Arc<AtomicBool>>,
+
+    // 3. Explore sidelines
+    explore: Option<ExploreState>,
+
+    // 4. Mistake visualization & "Why?"
+    mistake_flash: Option<MistakeFlash>,
+    why_explanation: Option<WhyExplanation>,
+    why_run_id: u64,
+    why_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for OpeningTrainerState {
@@ -71,6 +178,18 @@ impl Default for OpeningTrainerState {
             next_anim_id: 1,
             status_override: None,
             opening_all_done: false,
+            completion_overlay: None,
+            show_eval_bar: true,
+            lesson_eval: None,
+            lesson_eval_from: 0.5,
+            lesson_eval_anim_id: 0,
+            lesson_eval_run_id: 0,
+            lesson_eval_cancel: None,
+            explore: None,
+            mistake_flash: None,
+            why_explanation: None,
+            why_run_id: 0,
+            why_cancel: None,
         }
     }
 }
@@ -81,10 +200,42 @@ impl OpeningTrainerState {
         self.tree.line_by_id(id)
     }
 
+    pub fn lesson_board_size(&self, viewport_board_size: f32) -> f32 {
+        let eval_bar_space = if self.show_eval_bar { 38.0 } else { 0.0 };
+        (viewport_board_size - eval_bar_space).clamp(240.0, 660.0)
+    }
+
+    pub fn active_display_board(&self) -> Option<Board> {
+        if let Some(explore) = &self.explore {
+            return Some(explore.current_board());
+        }
+        if let Some(flash) = &self.mistake_flash {
+            if flash.showing_on_board {
+                return Some(flash.board_after);
+            }
+        }
+        self.current_line()
+            .map(|l| self.session.current_board(l))
+    }
+
     fn bump_epoch(&mut self) -> u64 {
         self.timer_epoch = self.timer_epoch.wrapping_add(1);
         self.waiting_for_timer = false;
         self.timer_epoch
+    }
+
+    fn cancel_lesson_eval(&mut self) {
+        if let Some(flag) = self.lesson_eval_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.lesson_eval_run_id = self.lesson_eval_run_id.wrapping_add(1);
+    }
+
+    fn cancel_why(&mut self) {
+        if let Some(flag) = self.why_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.why_run_id = self.why_run_id.wrapping_add(1);
     }
 }
 
@@ -158,8 +309,6 @@ impl ReviewApp {
         }
     }
 
-    /// Opens the guided Lesson screen for `family`, starting on the next uncompleted line
-    /// with the natural side (Black for defences, White otherwise) or saved preference.
     fn open_family_lesson(&mut self, family: &str, cx: &mut Context<Self>) {
         let color = self.openings.progress.preferred_color(family);
         let Some(line) = self
@@ -183,11 +332,18 @@ impl ReviewApp {
 
     fn return_to_openings_home(&mut self, cx: &mut Context<Self>) {
         self.openings.bump_epoch();
+        self.openings.cancel_lesson_eval();
+        self.openings.cancel_why();
         self.openings.screen = TrainerScreen::Home;
         self.openings.menu_open = false;
         self.openings.slide_anim = None;
+        self.openings.completion_overlay = None;
+        self.openings.explore = None;
+        self.openings.mistake_flash = None;
+        self.openings.why_explanation = None;
         self.openings.selected_square = None;
         self.openings.status_override = None;
+        self.openings.lesson_eval = None;
         self.drag_source = None;
         self.drag_start_position = None;
         self.drag_position = None;
@@ -201,8 +357,13 @@ impl ReviewApp {
         cx: &mut Context<Self>,
     ) {
         self.openings.bump_epoch();
+        self.openings.cancel_why();
         self.openings.selected_square = None;
         self.openings.slide_anim = None;
+        self.openings.completion_overlay = None;
+        self.openings.explore = None;
+        self.openings.mistake_flash = None;
+        self.openings.why_explanation = None;
         self.openings.status_override = None;
         self.openings.opening_all_done = false;
         self.drag_source = None;
@@ -211,6 +372,7 @@ impl ReviewApp {
         self.openings.session.mode = mode;
         self.openings.session.start_line(line);
 
+        self.start_lesson_eval(cx);
         if !self.openings.session.is_player_turn(line) && !self.openings.session.is_finished(line) {
             self.schedule_opponent_reply(cx);
         }
@@ -228,6 +390,18 @@ impl ReviewApp {
         if let Some(line) = self.openings.current_line() {
             self.start_guided_line(line, TrainerMode::Learn, cx);
         }
+    }
+
+    fn toggle_lesson_eval_bar(&mut self, cx: &mut Context<Self>) {
+        self.openings.show_eval_bar = !self.openings.show_eval_bar;
+        self.openings.menu_open = false;
+        if self.openings.show_eval_bar {
+            self.start_lesson_eval(cx);
+        } else {
+            self.openings.cancel_lesson_eval();
+            self.openings.lesson_eval = None;
+        }
+        cx.notify();
     }
 
     fn restart_opening_line(&mut self, cx: &mut Context<Self>) {
@@ -257,7 +431,10 @@ impl ReviewApp {
     }
 
     fn reveal_opening_hint(&mut self, cx: &mut Context<Self>) {
-        if self.openings.waiting_for_timer || self.openings.session.mode != TrainerMode::Practice {
+        if self.openings.waiting_for_timer
+            || self.openings.explore.is_some()
+            || self.openings.session.mode != TrainerMode::Practice
+        {
             return;
         }
         if let Some(line) = self.openings.current_line() {
@@ -268,10 +445,434 @@ impl ReviewApp {
         }
     }
 
-    fn trigger_slide_animation(&mut self, mv: ChessMove, before: chess::Board, cx: &mut Context<Self>) {
-        let (Some(piece), Some(side)) = (before.piece_on(mv.get_source()), before.color_on(mv.get_source())) else {
+    // -----------------------------------------------------------------------
+    // 2. Background Live Evaluation Bar (cancels stale searches immediately)
+    // -----------------------------------------------------------------------
+    fn start_lesson_eval(&mut self, cx: &mut Context<Self>) {
+        self.openings.cancel_lesson_eval();
+        if !self.openings.show_eval_bar || self.openings.screen != TrainerScreen::Lesson {
+            return;
+        }
+        let Some(executable) = self.engine_path.clone() else {
+            self.openings.lesson_eval = None;
             return;
         };
+        let (board, moves_uci) = if let Some(explore) = &self.openings.explore {
+            (explore.current_board(), explore.all_uci_moves())
+        } else if let Some(line) = self.openings.current_line() {
+            let ply = self.openings.session.current_ply;
+            (
+                self.openings.session.current_board(line),
+                line.moves[..ply].iter().map(uci_move).collect(),
+            )
+        } else {
+            return;
+        };
+
+        // Keep previous advantage for smooth transition animation, but clear stale text.
+        if let Some(prev) = &self.openings.lesson_eval {
+            self.openings.lesson_eval_from = prev.white_advantage();
+        }
+        self.openings.lesson_eval = None;
+
+        if let Some(terminal) = engine::terminal_analysis(board) {
+            self.openings.lesson_eval = Some(terminal);
+            self.openings.lesson_eval_anim_id = self.openings.lesson_eval_anim_id.wrapping_add(1);
+            return;
+        }
+
+        let position = engine::Position {
+            board,
+            starting_fen: Board::default().to_string(),
+            moves_uci,
+        };
+        let run_id = self.openings.lesson_eval_run_id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.openings.lesson_eval_cancel = Some(Arc::clone(&cancelled));
+
+        let (sender, receiver) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = engine::analyze_positions(
+                &executable,
+                &[position],
+                engine::SearchLimit::MoveTime(350),
+                cancelled,
+                |_, _, _, _| {},
+            );
+            let _ = sender.send_blocking(result);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.openings.lesson_eval_run_id != run_id {
+                    return; // Stale search result discarded.
+                }
+                app.openings.lesson_eval_cancel = None;
+                if let Ok(Some(mut results)) = result {
+                    if let Some(analysis) = results.pop() {
+                        app.openings.lesson_eval = Some(analysis);
+                        app.openings.lesson_eval_anim_id =
+                            app.openings.lesson_eval_anim_id.wrapping_add(1);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Explore Sidelines
+    // -----------------------------------------------------------------------
+    fn enter_explore_mode(&mut self, cx: &mut Context<Self>) {
+        if self.openings.waiting_for_timer || self.openings.completion_overlay.is_some() {
+            return;
+        }
+        // Disabled during active Practice run so it never pollutes a clean streak.
+        if self.openings.session.mode == TrainerMode::Practice {
+            return;
+        }
+        let Some(line) = self.openings.current_line() else {
+            return;
+        };
+        self.openings.cancel_why();
+        self.openings.mistake_flash = None;
+        self.openings.why_explanation = None;
+        self.openings.selected_square = None;
+        self.drag_source = None;
+        self.drag_start_position = None;
+        self.drag_position = None;
+
+        let ply = self.openings.session.current_ply;
+        let origin_board = self.openings.session.current_board(line);
+        self.openings.explore = Some(ExploreState {
+            origin_moves: line.moves[..ply].to_vec(),
+            origin_board,
+            moves: Vec::new(),
+            positions: vec![origin_board],
+            selected_square: None,
+        });
+        self.start_lesson_eval(cx);
+        cx.notify();
+    }
+
+    fn exit_explore_mode(&mut self, cx: &mut Context<Self>) {
+        if self.openings.explore.take().is_none() {
+            return;
+        }
+        self.openings.slide_anim = None;
+        self.drag_source = None;
+        self.drag_start_position = None;
+        self.drag_position = None;
+        self.start_lesson_eval(cx);
+        cx.notify();
+    }
+
+    fn explore_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(explore) = &mut self.openings.explore else {
+            return;
+        };
+        if explore.moves.pop().is_some() {
+            explore.positions.pop();
+            explore.selected_square = None;
+            self.start_lesson_eval(cx);
+            cx.notify();
+        }
+    }
+
+    fn explore_reset(&mut self, cx: &mut Context<Self>) {
+        let Some(explore) = &mut self.openings.explore else {
+            return;
+        };
+        explore.moves.clear();
+        explore.positions.truncate(1);
+        explore.selected_square = None;
+        self.start_lesson_eval(cx);
+        cx.notify();
+    }
+
+    fn play_explore_move(
+        &mut self,
+        source: Square,
+        destination: Square,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(explore) = &mut self.openings.explore else {
+            return false;
+        };
+        let board = explore.current_board();
+        let Some(chosen) = MoveGen::new_legal(&board)
+            .find(|mv| mv.get_source() == source && mv.get_dest() == destination)
+        else {
+            return false;
+        };
+        let chosen = if chosen.get_promotion().is_some() {
+            ChessMove::new(source, destination, Some(Piece::Queen))
+        } else {
+            chosen
+        };
+        let next_board = board.make_move_new(chosen);
+        audio::play(move_sound(board, chosen, next_board));
+        explore.moves.push(chosen);
+        explore.positions.push(next_board);
+        explore.selected_square = None;
+        self.trigger_slide_animation(chosen, board, false, cx);
+        self.start_lesson_eval(cx);
+        cx.notify();
+        true
+    }
+
+    /// Returns named book continuations from the current Explore position.
+    fn explore_book_continuations(&self) -> Vec<(ChessMove, String, String)> {
+        let Some(explore) = &self.openings.explore else {
+            return Vec::new();
+        };
+        let path = explore.full_path_uci();
+        let Some(node) = self.openings.tree.node_by_path(&path) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for &child_idx in node.children.values().take(6) {
+            let child = &self.openings.tree.nodes[child_idx];
+            let Some(mv) = child.mv else { continue };
+            let name = child
+                .line_ids
+                .first()
+                .and_then(|id| self.openings.tree.line_by_id(id))
+                .map(|l| format!("{} · {}", l.eco, l.variation))
+                .unwrap_or_default();
+            items.push((mv, child.san.clone(), name));
+        }
+        items
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Mistake display (~1s red X, then smooth slide back) & "Why?" button
+    // -----------------------------------------------------------------------
+    fn show_mistake_on_board(
+        &mut self,
+        source: Square,
+        dest: Square,
+        board_before: Board,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(legal_mv) = MoveGen::new_legal(&board_before)
+            .find(|mv| mv.get_source() == source && mv.get_dest() == dest)
+        else {
+            return;
+        };
+        let Some(piece) = board_before.piece_on(source) else {
+            return;
+        };
+        let Some(side) = board_before.color_on(source) else {
+            return;
+        };
+        let board_after = board_before.make_move_new(legal_mv);
+        let flash_id = self.openings.next_anim_id;
+        self.openings.next_anim_id = self.openings.next_anim_id.wrapping_add(1);
+        self.openings.mistake_flash = Some(MistakeFlash {
+            id: flash_id,
+            mv: legal_mv,
+            source,
+            dest,
+            piece,
+            side,
+            board_after,
+            board_before,
+            showing_on_board: true,
+        });
+        self.openings.why_explanation = None;
+        self.openings.waiting_for_timer = true;
+        let epoch = self.openings.timer_epoch;
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(MISTAKE_DISPLAY_MS))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.openings.timer_epoch != epoch {
+                    return;
+                }
+                app.openings.waiting_for_timer = false;
+                if let Some(flash) = &mut app.openings.mistake_flash {
+                    if flash.id == flash_id && flash.showing_on_board {
+                        flash.showing_on_board = false;
+                        let reverse = ChessMove::new(flash.dest, flash.source, None);
+                        let piece = flash.piece;
+                        let side = flash.side;
+                        app.trigger_slide_animation_raw(reverse, piece, side, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ask_why_mistake(&mut self, cx: &mut Context<Self>) {
+        let Some(flash) = self.openings.mistake_flash.clone() else {
+            return;
+        };
+        let Some(line) = self.openings.current_line() else {
+            return;
+        };
+        let Some(executable) = self.engine_path.clone() else {
+            self.openings.why_explanation = Some(WhyExplanation {
+                loading: false,
+                message: "Stockfish not found.".into(),
+                reply_arrow: None,
+                is_good_move: false,
+            });
+            cx.notify();
+            return;
+        };
+
+        self.openings.cancel_why();
+        let run_id = self.openings.why_run_id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.openings.why_cancel = Some(Arc::clone(&cancelled));
+        self.openings.why_explanation = Some(WhyExplanation {
+            loading: true,
+            message: "Checking Stockfish…".into(),
+            reply_arrow: None,
+            is_good_move: false,
+        });
+
+        let ply = self.openings.session.current_ply;
+        let mut moves_before: Vec<String> = line.moves[..ply].iter().map(uci_move).collect();
+        let mut moves_after = moves_before.clone();
+        moves_after.push(uci_move(&flash.mv));
+        let start_fen = Board::default().to_string();
+        let pos_before = engine::Position {
+            board: flash.board_before,
+            starting_fen: start_fen.clone(),
+            moves_uci: std::mem::take(&mut moves_before),
+        };
+        let pos_after = engine::Position {
+            board: flash.board_after,
+            starting_fen: start_fen,
+            moves_uci: moves_after,
+        };
+        let player_color = self.openings.session.player_color;
+        let board_after = flash.board_after;
+
+        let (sender, receiver) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = engine::analyze_positions(
+                &executable,
+                &[pos_before, pos_after],
+                engine::SearchLimit::Depth(12),
+                cancelled,
+                |_, _, _, _| {},
+            );
+            let _ = sender.send_blocking(result);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.openings.why_run_id != run_id {
+                    return;
+                }
+                app.openings.why_cancel = None;
+                let explanation = match result {
+                    Ok(Some(results)) if results.len() == 2 => {
+                        let before = &results[0];
+                        let after = &results[1];
+                        let before_cp = eval_cp_for_side(before, player_color);
+                        let after_cp = eval_cp_for_side(after, player_color);
+                        let delta_cp = after_cp - before_cp;
+                        let delta_str = format!("{:+.1}", delta_cp as f32 / 100.0);
+                        let b_str = super::panels::real_eval_label(before);
+                        let a_str = super::panels::real_eval_label(after);
+
+                        let best_reply_uci =
+                            after.candidates.first().map(|c| c.best_move.as_str());
+                        let reply_arrow = best_reply_uci.and_then(parse_uci_move);
+                        let reply_san = reply_arrow
+                            .and_then(|(s, d)| {
+                                MoveGen::new_legal(&board_after)
+                                    .find(|m| m.get_source() == s && m.get_dest() == d)
+                            })
+                            .map(|m| game::san_for_move(&board_after, m));
+
+                        if delta_cp >= -GOOD_MOVE_MAX_CP_LOSS {
+                            WhyExplanation {
+                                loading: false,
+                                message: format!("Good move, but not this line ({b_str} → {a_str})"),
+                                reply_arrow: None,
+                                is_good_move: true,
+                            }
+                        } else if let Some(san) = reply_san {
+                            WhyExplanation {
+                                loading: false,
+                                message: format!(
+                                    "After {san}: {b_str} → {a_str} ({delta_str})"
+                                ),
+                                reply_arrow,
+                                is_good_move: false,
+                            }
+                        } else {
+                            WhyExplanation {
+                                loading: false,
+                                message: format!("Eval: {b_str} → {a_str} ({delta_str})"),
+                                reply_arrow,
+                                is_good_move: false,
+                            }
+                        }
+                    }
+                    Ok(_) => WhyExplanation {
+                        loading: false,
+                        message: "Analysis cancelled.".into(),
+                        reply_arrow: None,
+                        is_good_move: false,
+                    },
+                    Err(err) => WhyExplanation {
+                        loading: false,
+                        message: err,
+                        reply_arrow: None,
+                        is_good_move: false,
+                    },
+                };
+                app.openings.why_explanation = Some(explanation);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Animations, Opponent Auto-Reply, and Completion Overlay
+    // -----------------------------------------------------------------------
+    fn trigger_slide_animation(
+        &mut self,
+        mv: ChessMove,
+        before: Board,
+        is_return: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(piece), Some(side)) =
+            (before.piece_on(mv.get_source()), before.color_on(mv.get_source()))
+        else {
+            return;
+        };
+        self.trigger_slide_animation_raw(mv, piece, side, is_return, cx);
+    }
+
+    fn trigger_slide_animation_raw(
+        &mut self,
+        mv: ChessMove,
+        piece: Piece,
+        side: Color,
+        is_return: bool,
+        cx: &mut Context<Self>,
+    ) {
         let anim_id = self.openings.next_anim_id;
         self.openings.next_anim_id = self.openings.next_anim_id.wrapping_add(1);
         self.openings.slide_anim = Some(SlideAnimation {
@@ -279,13 +880,19 @@ impl ReviewApp {
             mv,
             piece,
             side,
+            is_return,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(MOVE_ANIM_MS + 20))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.openings.slide_anim.as_ref().is_some_and(|a| a.id == anim_id) {
+                if app
+                    .openings
+                    .slide_anim
+                    .as_ref()
+                    .is_some_and(|a| a.id == anim_id)
+                {
                     app.openings.slide_anim = None;
                     cx.notify();
                 }
@@ -302,7 +909,9 @@ impl ReviewApp {
                 .timer(Duration::from_millis(OPPONENT_DELAY_MS))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.openings.timer_epoch != epoch || app.openings.screen != TrainerScreen::Lesson
+                if app.openings.timer_epoch != epoch
+                    || app.openings.screen != TrainerScreen::Lesson
+                    || app.openings.explore.is_some()
                 {
                     return;
                 }
@@ -317,8 +926,9 @@ impl ReviewApp {
                         line.positions.get(ply_before + 1),
                     ) {
                         audio::play(move_sound(before, opp_mv, after));
-                        app.trigger_slide_animation(opp_mv, before, cx);
+                        app.trigger_slide_animation(opp_mv, before, false, cx);
                     }
+                    app.start_lesson_eval(cx);
                     if app.openings.session.is_finished(line) {
                         app.handle_line_finished(line, cx);
                     }
@@ -327,6 +937,26 @@ impl ReviewApp {
             });
         })
         .detach();
+    }
+
+    fn skip_completion_overlay(&mut self, cx: &mut Context<Self>) {
+        let Some(overlay) = self.openings.completion_overlay.take() else {
+            return;
+        };
+        self.openings.bump_epoch();
+        match overlay.next_action {
+            CompletionNext::RepeatPractice(line) => {
+                self.start_guided_line(line, TrainerMode::Practice, cx);
+            }
+            CompletionNext::NextLine(next_line) => {
+                self.start_guided_line(next_line, TrainerMode::Learn, cx);
+            }
+            CompletionNext::AllDone => {
+                self.openings.opening_all_done = true;
+                self.openings.status_override = Some(("Opening complete!".into(), false));
+                cx.notify();
+            }
+        }
     }
 
     fn handle_line_finished(&mut self, line: &'static OpeningLine, cx: &mut Context<Self>) {
@@ -363,23 +993,50 @@ impl ReviewApp {
             self.openings.progress.save_to_disk();
 
             let completed_now = progress.as_ref().is_some_and(|p| p.completed);
-            let clean = self.openings.session.mistakes == 0 && !self.openings.session.used_hint;
-
-            self.openings.status_override = Some((
-                if completed_now && clean {
-                    "Line completed!".into()
-                } else if clean {
-                    let streak = progress.as_ref().map_or(1, |p| p.clean_streak);
-                    format!("Clean run ({streak}/{CLEAN_RUNS_TO_COMPLETE})")
+            let streak = progress.as_ref().map_or(0, |p| p.clean_streak);
+            let next_action = if completed_now {
+                if let Some(ref fam) = family {
+                    let all_lines = self.openings.tree.lines_in_family(fam);
+                    let all_done = all_lines
+                        .iter()
+                        .all(|l| self.openings.progress.is_completed(&l.id, color));
+                    if all_done {
+                        CompletionNext::AllDone
+                    } else if let Some(next_line) = self.openings.tree.next_line_in_family(
+                        fam,
+                        Some(&line.id),
+                        color,
+                        &self.openings.progress,
+                    ) {
+                        CompletionNext::NextLine(next_line)
+                    } else {
+                        CompletionNext::AllDone
+                    }
                 } else {
-                    "Good! Try a clean run".into()
-                },
-                false,
-            ));
+                    CompletionNext::AllDone
+                }
+            } else {
+                CompletionNext::RepeatPractice(line)
+            };
+
+            let overlay_id = self.openings.next_anim_id;
+            self.openings.next_anim_id = self.openings.next_anim_id.wrapping_add(1);
+            let delay_ms = if completed_now {
+                MASTERED_CELEBRATION_MS
+            } else {
+                SINGLE_RUN_CELEBRATION_MS
+            };
+            self.openings.completion_overlay = Some(CompletionOverlay {
+                id: overlay_id,
+                variation_name: line.variation.clone(),
+                mastered: completed_now,
+                clean_streak: streak,
+                next_action,
+            });
 
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(FINISH_ADVANCE_DELAY_MS))
+                    .timer(Duration::from_millis(delay_ms))
                     .await;
                 let _ = this.update(cx, |app, cx| {
                     if app.openings.timer_epoch != epoch
@@ -387,38 +1044,16 @@ impl ReviewApp {
                     {
                         return;
                     }
-                    if completed_now {
-                        if let Some(ref fam) = family {
-                            let all_lines = app.openings.tree.lines_in_family(fam);
-                            let all_done = all_lines
-                                .iter()
-                                .all(|l| app.openings.progress.is_completed(&l.id, color));
-                            if all_done {
-                                app.openings.opening_all_done = true;
-                                app.openings.waiting_for_timer = false;
-                                app.openings.status_override =
-                                    Some(("Opening complete!".into(), false));
-                                cx.notify();
-                                return;
-                            }
-                            if let Some(next_line) = app.openings.tree.next_line_in_family(
-                                fam,
-                                Some(&line.id),
-                                color,
-                                &app.openings.progress,
-                            ) {
-                                app.start_guided_line(next_line, TrainerMode::Learn, cx);
-                                return;
-                            }
-                        }
-                    }
-                    app.start_guided_line(line, TrainerMode::Practice, cx);
+                    app.skip_completion_overlay(cx);
                 });
             })
             .detach();
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Drag & Click handlers (both Lesson & Explore)
+    // -----------------------------------------------------------------------
     fn begin_opening_drag(
         &mut self,
         square: Square,
@@ -429,7 +1064,17 @@ impl ReviewApp {
         self.drag_source = None;
         self.drag_start_position = None;
         self.drag_position = None;
-        if self.openings.waiting_for_timer {
+        if self.openings.waiting_for_timer || self.openings.completion_overlay.is_some() {
+            return;
+        }
+        if let Some(explore) = &mut self.openings.explore {
+            let board = explore.current_board();
+            if board.color_on(square) == Some(board.side_to_move()) {
+                self.drag_source = Some(square);
+                self.drag_start_position = Some(position);
+                explore.selected_square = Some(square);
+                cx.notify();
+            }
             return;
         }
         let Some(line) = self.openings.current_line() else {
@@ -457,6 +1102,10 @@ impl ReviewApp {
             cx.notify();
             return;
         }
+        if self.openings.explore.is_some() {
+            self.play_explore_move(source, destination, cx);
+            return;
+        }
         self.attempt_opening_move(source, destination, cx);
     }
 
@@ -466,13 +1115,23 @@ impl ReviewApp {
         destination: Square,
         cx: &mut Context<Self>,
     ) {
-        if self.openings.waiting_for_timer {
+        if self.openings.waiting_for_timer || self.openings.completion_overlay.is_some() {
             return;
         }
         let Some(line) = self.openings.current_line() else {
             return;
         };
         let ply_before = self.openings.session.current_ply;
+        let board_before = self.openings.session.current_board(line);
+        // Reject illegal chess moves silently (don't count as opening mistakes).
+        let is_legal = MoveGen::new_legal(&board_before)
+            .any(|mv| mv.get_source() == source && mv.get_dest() == destination);
+        if !is_legal {
+            self.openings.selected_square = None;
+            cx.notify();
+            return;
+        }
+
         match self
             .openings
             .session
@@ -481,13 +1140,17 @@ impl ReviewApp {
             MoveCheckResult::Correct { mv } => {
                 self.openings.selected_square = None;
                 self.openings.status_override = None;
+                self.openings.mistake_flash = None;
+                self.openings.why_explanation = None;
+                self.openings.cancel_why();
                 if let (Some(&before), Some(&after)) = (
                     line.positions.get(ply_before),
                     line.positions.get(ply_before + 1),
                 ) {
                     audio::play(move_sound(before, mv, after));
-                    self.trigger_slide_animation(mv, before, cx);
+                    self.trigger_slide_animation(mv, before, false, cx);
                 }
+                self.start_lesson_eval(cx);
                 if self.openings.session.is_finished(line) {
                     self.handle_line_finished(line, cx);
                 } else {
@@ -503,6 +1166,7 @@ impl ReviewApp {
                     .clone()
                     .unwrap_or_else(|| "Try again".into());
                 self.openings.status_override = Some((msg, true));
+                self.show_mistake_on_board(source, destination, board_before, cx);
             }
             MoveCheckResult::NotYourTurn | MoveCheckResult::Finished => {
                 self.openings.selected_square = None;
@@ -513,9 +1177,36 @@ impl ReviewApp {
 
     fn click_opening_square(&mut self, square: Square, cx: &mut Context<Self>) {
         self.openings.menu_open = false;
-        if self.openings.waiting_for_timer {
+        if self.openings.waiting_for_timer || self.openings.completion_overlay.is_some() {
             return;
         }
+        if let Some(explore) = &self.openings.explore {
+            let board = explore.current_board();
+            if let Some(source) = explore.selected_square {
+                if source == square {
+                    if let Some(ex) = &mut self.openings.explore {
+                        ex.selected_square = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                if board.color_on(square) == Some(board.side_to_move()) {
+                    if let Some(ex) = &mut self.openings.explore {
+                        ex.selected_square = Some(square);
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.play_explore_move(source, square, cx);
+            } else if board.color_on(square) == Some(board.side_to_move()) {
+                if let Some(ex) = &mut self.openings.explore {
+                    ex.selected_square = Some(square);
+                }
+                cx.notify();
+            }
+            return;
+        }
+
         let Some(line) = self.openings.current_line() else {
             return;
         };
@@ -619,14 +1310,7 @@ impl ReviewApp {
                         theme::TEXT_MUTED
                     }))
                     .child(if self.openings.search_focused {
-                        format!(
-                            "{}|",
-                            if has_query {
-                                &query
-                            } else {
-                                ""
-                            }
-                        )
+                        format!("{}|", if has_query { &query } else { "" })
                     } else if has_query {
                         query.clone()
                     } else {
@@ -749,7 +1433,6 @@ impl ReviewApp {
             search_wrap = search_wrap.child(dropdown);
         }
 
-        // Either "Your progress" cards (most recent first) or 6 popular starter openings.
         let section = if !started.is_empty() {
             let mut grid = div().w_full().flex().flex_wrap().justify_center().gap_4();
             for summary in started {
@@ -981,7 +1664,7 @@ impl ReviewApp {
     }
 
     // -----------------------------------------------------------------------
-    // Screen 2: Guided Lesson
+    // Screen 2: Guided Lesson (+ Completion, Eval Bar, Explore, Mistake/Why?)
     // -----------------------------------------------------------------------
     fn openings_lesson_view(
         &self,
@@ -993,9 +1676,13 @@ impl ReviewApp {
         };
         let session = &self.openings.session;
         let flipped = session.player_color == Color::Black;
-        let board_size = viewport_board_size.clamp(240.0, 680.0);
+        let exploring = self.openings.explore.is_some();
+        let board_size = self.openings.lesson_board_size(viewport_board_size);
         let piece_size = board_size / 8.0 * 0.93;
-        let board = session.current_board(line);
+        let board = self
+            .openings
+            .active_display_board()
+            .unwrap_or_else(|| session.current_board(line));
         let progress = self.openings.progress.get(&line.id, session.player_color);
         let family_lines = self.openings.tree.lines_in_family(&line.family);
         let family_done = family_lines
@@ -1008,13 +1695,42 @@ impl ReviewApp {
             session.current_ply as f32 / line.moves.len() as f32
         };
 
-        let last_move = session
-            .current_ply
-            .checked_sub(1)
-            .and_then(|i| line.moves.get(i))
-            .copied();
-        let hint_move = session.visible_hint_move(line);
-        let anim_dest = self.openings.slide_anim.as_ref().map(|a| a.mv.get_dest());
+        let last_move = if let Some(explore) = &self.openings.explore {
+            explore.last_move()
+        } else {
+            session
+                .current_ply
+                .checked_sub(1)
+                .and_then(|i| line.moves.get(i))
+                .copied()
+        };
+        let mistake_on_board = self
+            .openings
+            .mistake_flash
+            .as_ref()
+            .filter(|f| f.showing_on_board);
+        let active_selected = if let Some(explore) = &self.openings.explore {
+            explore.selected_square
+        } else {
+            self.openings.selected_square
+        };
+        let hint_move = if exploring {
+            None
+        } else {
+            session.visible_hint_move(line)
+        };
+        let anim_dest = self
+            .openings
+            .slide_anim
+            .as_ref()
+            .filter(|a| !a.is_return)
+            .map(|a| a.mv.get_dest());
+        let anim_return_src = self
+            .openings
+            .slide_anim
+            .as_ref()
+            .filter(|a| a.is_return)
+            .map(|a| a.mv.get_dest());
 
         let mut grid = div()
             .relative()
@@ -1040,10 +1756,14 @@ impl ReviewApp {
                 } else {
                     theme::BOARD_DARK
                 };
-                let is_selected = self.openings.selected_square == Some(square);
+                let is_selected = active_selected == Some(square);
                 let is_last =
                     last_move.is_some_and(|mv| mv.get_source() == square || mv.get_dest() == square);
-                let square_color = if is_selected {
+                let is_mistake_sq = mistake_on_board
+                    .is_some_and(|f| f.source == square || f.dest == square);
+                let square_color = if is_mistake_sq {
+                    blend_rgb(base_color, 0xc94a42, 0.72)
+                } else if is_selected {
                     theme::BOARD_HIGHLIGHT
                 } else if is_last {
                     blend_rgb(base_color, theme::BOARD_HIGHLIGHT, 0.42)
@@ -1052,7 +1772,7 @@ impl ReviewApp {
                 };
                 let hide_for_drag =
                     self.drag_source == Some(square) && self.drag_position.is_some();
-                let hide_for_anim = anim_dest == Some(square);
+                let hide_for_anim = anim_dest == Some(square) || anim_return_src == Some(square);
                 let cell = match (board.piece_on(square), board.color_on(square)) {
                     _ if hide_for_drag || hide_for_anim => div().into_any_element(),
                     (Some(piece), Some(side)) => {
@@ -1060,35 +1780,57 @@ impl ReviewApp {
                     }
                     _ => div().into_any_element(),
                 };
-                rank_row = rank_row.child(
-                    div()
-                        .id(SharedString::from(format!("op-sq-{square}")))
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(square_color))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                                app.begin_opening_drag(square, event.position, cx)
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| app.finish_opening_drag(square, cx)),
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.click_opening_square(square, cx);
-                        }))
-                        .child(cell),
-                );
+                let mut sq_div = div()
+                    .id(SharedString::from(format!("op-sq-{square}")))
+                    .relative()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(square_color))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                            app.begin_opening_drag(square, event.position, cx)
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| app.finish_opening_drag(square, cx)),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.click_opening_square(square, cx);
+                    }))
+                    .child(cell);
+
+                // Red × badge on wrong move destination square.
+                if mistake_on_board.is_some_and(|f| f.dest == square) {
+                    let badge = (board_size / 8.0 * 0.36).clamp(16.0, 26.0);
+                    sq_div = sq_div.child(
+                        div()
+                            .absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .w(px(badge))
+                            .h(px(badge))
+                            .rounded_full()
+                            .bg(rgb(0xc93b32))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child("×"),
+                    );
+                }
+                rank_row = rank_row.child(sq_div);
             }
             grid = grid.child(rank_row);
         }
 
-        // Smooth 180ms sliding piece overlay.
+        // Smooth 180ms sliding piece overlay (also handles reverse return slide after mistake!).
         if let Some(anim) = &self.openings.slide_anim {
             let sq_size = board_size / 8.0;
             let (sx, sy) = square_top_left(anim.mv.get_source(), sq_size, flipped);
@@ -1113,14 +1855,45 @@ impl ReviewApp {
             );
         }
 
-        if let Some(hint) = hint_move {
-            let from = hint.get_source();
-            let to = hint.get_dest();
+        // Gather arrows (hint arrow in Lesson; book continuations + engine best in Explore; reply arrow in "Why?").
+        let book_continuations = self.explore_book_continuations();
+        let engine_best_uci = self
+            .openings
+            .lesson_eval
+            .as_ref()
+            .and_then(|e| e.candidates.first())
+            .map(|c| c.best_move.clone());
+        let engine_best_arrow = engine_best_uci.as_deref().and_then(parse_uci_move);
+        let why_reply_arrow = self
+            .openings
+            .why_explanation
+            .as_ref()
+            .and_then(|w| w.reply_arrow);
+
+        let mut overlay_arrows: Vec<(Square, Square, gpui::Rgba)> = Vec::new();
+        if exploring {
+            for (mv, _, _) in &book_continuations {
+                overlay_arrows.push((mv.get_source(), mv.get_dest(), rgba(0x5288c499)));
+            }
+            if let Some((s, d)) = engine_best_arrow {
+                overlay_arrows.push((s, d, rgba(0x4ccf82dd)));
+            }
+        } else {
+            if let Some(hint) = hint_move {
+                overlay_arrows.push((hint.get_source(), hint.get_dest(), rgba(0x4ccf82dd)));
+            }
+            if let Some((s, d)) = why_reply_arrow {
+                overlay_arrows.push((s, d, rgba(0xd9534fcc)));
+            }
+        }
+        if !overlay_arrows.is_empty() {
             grid = grid.child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        paint_arrow_oriented(window, bounds, from, to, rgba(0x4ccf82dd), flipped);
+                        for &(from, to, color) in &overlay_arrows {
+                            paint_arrow_oriented(window, bounds, from, to, color, flipped);
+                        }
                     },
                 )
                 .absolute()
@@ -1129,6 +1902,18 @@ impl ReviewApp {
                 .size_full(),
             );
         }
+
+        // 1. Completion overlay (ring filling + green check + confetti on mastered; subtle check on single run).
+        if let Some(overlay) = &self.openings.completion_overlay {
+            grid = grid.child(self.completion_overlay_element(overlay, cx));
+        }
+
+        // 2. Live evaluation bar beside the board (flips with the board!).
+        let eval_bar_el = if self.openings.show_eval_bar {
+            Some(self.lesson_eval_bar(board_size, flipped))
+        } else {
+            None
+        };
 
         // Top lesson header with Back button, title, progress bar, and ⋯ menu.
         let mut menu_wrap = div().relative().child(
@@ -1151,12 +1936,17 @@ impl ReviewApp {
                 .child("⋯"),
         );
         if self.openings.menu_open {
+            let eval_label = if self.openings.show_eval_bar {
+                "Hide eval bar"
+            } else {
+                "Show eval bar"
+            };
             menu_wrap = menu_wrap.child(
                 div()
                     .absolute()
                     .top(px(36.0))
                     .right_0()
-                    .w(px(172.0))
+                    .w(px(176.0))
                     .rounded_lg()
                     .overflow_hidden()
                     .bg(rgb(theme::CARD_BG))
@@ -1167,6 +1957,9 @@ impl ReviewApp {
                     .flex_col()
                     .child(menu_item("Switch side", "ot-menu-switch", cx, |app, cx| {
                         app.switch_lesson_side(cx)
+                    }))
+                    .child(menu_item(eval_label, "ot-menu-eval", cx, |app, cx| {
+                        app.toggle_lesson_eval_bar(cx)
                     }))
                     .child(
                         menu_item("Restart line", "ot-menu-restart", cx, |app, cx| {
@@ -1265,7 +2058,310 @@ impl ReviewApp {
                     .child(menu_wrap),
             );
 
-        // One short instruction at a time.
+        let slim_panel = if exploring {
+            self.explore_side_panel(book_continuations, engine_best_uci, cx)
+                .into_any_element()
+        } else {
+            self.lesson_side_panel(line, &progress, family_done, family_lines.len(), cx)
+                .into_any_element()
+        };
+
+        let mut board_with_eval = div().flex().items_center().gap_2();
+        if let Some(eval_bar) = eval_bar_el {
+            board_with_eval = board_with_eval.child(eval_bar);
+        }
+        board_with_eval = board_with_eval.child(grid);
+
+        div()
+            .id("ot-lesson-page")
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|app, _, _, cx| {
+                if app.openings.menu_open {
+                    app.openings.menu_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(top_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .p_5()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap_6()
+                    .child(board_with_eval)
+                    .child(slim_panel),
+            )
+            .into_any_element()
+    }
+
+    fn lesson_eval_bar(&self, board_size: f32, flipped: bool) -> impl IntoElement {
+        let white_adv = self
+            .openings
+            .lesson_eval
+            .as_ref()
+            .map_or(self.openings.lesson_eval_from, engine::Analysis::white_advantage);
+        let from_adv = self.openings.lesson_eval_from;
+        let score_text = self
+            .openings
+            .lesson_eval
+            .as_ref()
+            .map(super::panels::real_eval_label)
+            .unwrap_or_else(|| "--".into());
+        let anim_id = format!("ot-eval-bar-{}", self.openings.lesson_eval_anim_id);
+
+        // Standard: White at bottom, Black at top. Flipped (playing Black): White at top, Black at bottom!
+        let (top_color, bottom_color, top_frac_from, top_frac_to) = if flipped {
+            (theme::EVAL_WHITE, theme::EVAL_BLACK, from_adv, white_adv)
+        } else {
+            (
+                theme::EVAL_BLACK,
+                theme::EVAL_WHITE,
+                1.0 - from_adv,
+                1.0 - white_adv,
+            )
+        };
+        let label_on_top = if flipped {
+            white_adv >= 0.5
+        } else {
+            white_adv < 0.5
+        };
+        let label_color = if label_on_top == flipped {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::EVAL_WHITE
+        };
+
+        let mut bar = div()
+            .relative()
+            .w(px(28.0))
+            .h(px(board_size))
+            .rounded_sm()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(theme::EVAL_BORDER))
+            .bg(rgb(bottom_color))
+            .child(
+                div()
+                    .id("ot-eval-top-seg")
+                    .w_full()
+                    .h(px(board_size * top_frac_from))
+                    .bg(rgb(top_color))
+                    .with_animation(
+                        anim_id,
+                        Animation::new(Duration::from_millis(320)).with_easing(ease_in_out),
+                        move |el, phase| {
+                            let f = top_frac_from + (top_frac_to - top_frac_from) * phase;
+                            el.h(px(board_size * f))
+                        },
+                    ),
+            );
+
+        let score_badge = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .text_xs()
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(rgb(label_color))
+            .child(score_text);
+        bar = bar.child(if label_on_top {
+            score_badge.top(px(4.0))
+        } else {
+            score_badge.bottom(px(4.0))
+        });
+        bar
+    }
+
+    fn completion_overlay_element(
+        &self,
+        overlay: &CompletionOverlay,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mastered = overlay.mastered;
+        let anim_id = overlay.id;
+        let variation = overlay.variation_name.clone();
+        let subtitle = if mastered {
+            "Mastered!".to_string()
+        } else if overlay.clean_streak > 0 {
+            format!("Clean run {}/{CLEAN_RUNS_TO_COMPLETE}", overlay.clean_streak)
+        } else {
+            "Good run — try again cleanly".to_string()
+        };
+
+        let ring_canvas = div()
+            .w(px(110.0))
+            .h(px(110.0))
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(110.0))
+                    .h(px(110.0))
+                    .with_animation(
+                        format!("ot-comp-ring-{anim_id}"),
+                        Animation::new(Duration::from_millis(if mastered { 750 } else { 450 }))
+                            .with_easing(ease_in_out),
+                        move |el, phase| {
+                            el.child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let cx =
+                                            bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
+                                        let cy = bounds.origin.y.as_f32()
+                                            + bounds.size.height.as_f32() / 2.0;
+                                        let r = 38.0;
+                                        let segs = 32;
+
+                                        // Confetti burst on mastered completion.
+                                        if mastered {
+                                            let colors: [u32; 5] = [
+                                                0x3b8a36ff,
+                                                0xd4af58ff,
+                                                0x5cb85cff,
+                                                0xf5efe2ff,
+                                                0x7cb074ff,
+                                            ];
+                                            for i in 0..14 {
+                                                let ang =
+                                                    std::f32::consts::TAU * i as f32 / 14.0;
+                                                let dist = r * 0.6 + phase * 38.0;
+                                                let px_c = cx + ang.cos() * dist;
+                                                let py_c = cy + ang.sin() * dist;
+                                                let sz = 3.5 * (1.0 - phase * 0.45);
+                                                let mut dot = PathBuilder::fill();
+                                                dot.add_polygon(
+                                                    &[
+                                                        point(px(px_c - sz), px(py_c - sz)),
+                                                        point(px(px_c + sz), px(py_c - sz)),
+                                                        point(px(px_c + sz), px(py_c + sz)),
+                                                        point(px(px_c - sz), px(py_c + sz)),
+                                                    ],
+                                                    true,
+                                                );
+                                                if let Ok(path) = dot.build() {
+                                                    window.paint_path(
+                                                        path,
+                                                        rgba(colors[i % colors.len()]),
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        let track_pts: Vec<_> = (0..segs)
+                                            .map(|i| {
+                                                let a = std::f32::consts::TAU * i as f32 / segs as f32;
+                                                point(px(cx + a.cos() * r), px(cy + a.sin() * r))
+                                            })
+                                            .collect();
+                                        let mut track = PathBuilder::stroke(px(5.0));
+                                        track.add_polygon(&track_pts, true);
+                                        if let Ok(path) = track.build() {
+                                            window.paint_path(path, rgba(0xdbe5daff));
+                                        }
+
+                                        let target_frac = if mastered { 1.0 } else { 0.5 };
+                                        let frac = (phase * target_frac).clamp(0.01, 1.0);
+                                        let steps = ((segs as f32 * frac).ceil() as usize).max(2);
+                                        let mut arc = PathBuilder::stroke(px(5.0));
+                                        for i in 0..=steps {
+                                            let t = (i as f32 / steps as f32) * frac;
+                                            let a = -std::f32::consts::FRAC_PI_2
+                                                + std::f32::consts::TAU * t;
+                                            let p = point(px(cx + a.cos() * r), px(cy + a.sin() * r));
+                                            if i == 0 {
+                                                arc.move_to(p);
+                                            } else {
+                                                arc.line_to(p);
+                                            }
+                                        }
+                                        if let Ok(path) = arc.build() {
+                                            window.paint_path(path, rgba(0x2e8540ff));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            )
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .text_3xl()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(0x2e8540))
+                    .child("✓"),
+            );
+
+        div()
+            .id("ot-completion-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x10282088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|app, _, _, cx| {
+                cx.stop_propagation();
+                app.skip_completion_overlay(cx);
+            }))
+            .child(
+                div()
+                    .px_8()
+                    .py_6()
+                    .rounded_2xl()
+                    .bg(rgb(theme::CARD_BG))
+                    .border_1()
+                    .border_color(rgb(theme::SAGE_SELECTED_BORDER))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(ring_canvas)
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(subtitle),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(variation),
+                    ),
+            )
+    }
+
+    fn lesson_side_panel(
+        &self,
+        line: &OpeningLine,
+        progress: &crate::opening_trainer::LineProgress,
+        family_done: usize,
+        family_total: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let session = &self.openings.session;
         let (instruction, is_error) = if let Some((msg, err)) = &self.openings.status_override {
             (msg.clone(), *err)
         } else if self.openings.opening_all_done {
@@ -1289,11 +2385,15 @@ impl ReviewApp {
         let can_hint = session.mode == TrainerMode::Practice
             && !self.openings.waiting_for_timer
             && session.is_player_turn(line);
+        let can_explore = session.mode != TrainerMode::Practice
+            && !self.openings.waiting_for_timer
+            && self.openings.completion_overlay.is_none();
+        let has_mistake = self.openings.mistake_flash.is_some();
 
         let mut hint_btn = div()
             .id("ot-hint-btn")
-            .w_full()
-            .py(px(10.0))
+            .flex_1()
+            .py(px(9.0))
             .rounded_lg()
             .border_1()
             .border_color(rgb(theme::CARD_BORDER))
@@ -1305,7 +2405,7 @@ impl ReviewApp {
             .flex()
             .items_center()
             .justify_center()
-            .text_sm()
+            .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(if can_hint {
                 theme::TEXT_PRIMARY
@@ -1320,9 +2420,43 @@ impl ReviewApp {
                 .on_click(cx.listener(|app, _, _, cx| app.reveal_opening_hint(cx)));
         }
 
-        let slim_panel = div()
+        let mut explore_btn = div()
+            .id("ot-explore-btn")
+            .flex_1()
+            .py(px(9.0))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(if can_explore {
+                theme::ACCENT
+            } else {
+                theme::CARD_BORDER
+            }))
+            .bg(rgb(if can_explore {
+                theme::CARD_BG
+            } else {
+                theme::ROW_ALT
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(if can_explore {
+                theme::ACCENT
+            } else {
+                theme::TEXT_MUTED
+            }))
+            .child("Explore");
+        if can_explore {
+            explore_btn = explore_btn
+                .hover(|s| s.bg(rgb(theme::SAGE_SOFT)))
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| app.enter_explore_mode(cx)));
+        }
+
+        let mut panel = div()
             .flex_shrink_0()
-            .w(px(248.0))
+            .w(px(252.0))
             .p_5()
             .rounded_xl()
             .bg(rgb(theme::CARD_BG))
@@ -1330,7 +2464,7 @@ impl ReviewApp {
             .border_color(rgb(theme::CARD_BORDER))
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -1351,12 +2485,12 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("{family_done}/{}", family_lines.len())),
+                            .child(format!("{family_done}/{family_total}")),
                     ),
             )
             .child(
                 div()
-                    .min_h(px(48.0))
+                    .min_h(px(44.0))
                     .flex()
                     .items_center()
                     .text_lg()
@@ -1392,38 +2526,272 @@ impl ReviewApp {
                             .child("clean runs"),
                     ),
             )
-            .child(hint_btn);
+            .child(div().flex().gap_2().child(hint_btn).child(explore_btn));
+
+        // 4. "Why?" button after a mistake.
+        if has_mistake {
+            if let Some(why) = &self.openings.why_explanation {
+                let (bg, fg) = if why.loading {
+                    (theme::ROW_ALT, theme::TEXT_MUTED)
+                } else if why.is_good_move {
+                    (theme::NOTICE_BG, theme::NOTICE_TEXT)
+                } else {
+                    (theme::ROW_ALT, theme::TEXT_PRIMARY)
+                };
+                panel = panel.child(
+                    div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(rgb(bg))
+                        .border_1()
+                        .border_color(rgb(theme::CARD_DIVIDER))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg))
+                        .child(why.message.clone()),
+                );
+            } else {
+                panel = panel.child(
+                    div()
+                        .id("ot-why-btn")
+                        .w_full()
+                        .py(px(8.0))
+                        .rounded_lg()
+                        .bg(rgb(theme::ERROR_BG))
+                        .hover(|s| s.bg(rgb(0xefd0ca)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(theme::ERROR_TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| app.ask_why_mistake(cx)))
+                        .child("Why?"),
+                );
+            }
+        }
+
+        panel.into_any_element()
+    }
+
+    fn explore_side_panel(
+        &self,
+        book_moves: Vec<(ChessMove, String, String)>,
+        engine_best_uci: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut book_section = div().flex().flex_col().gap_1();
+        if book_moves.is_empty() {
+            book_section = book_section.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Out of book."),
+            );
+        } else {
+            for (mv, san, name) in book_moves {
+                let s = mv.get_source();
+                let d = mv.get_dest();
+                book_section = book_section.child(
+                    div()
+                        .id(SharedString::from(format!("ot-exp-book-{san}")))
+                        .px_2()
+                        .py(px(5.0))
+                        .rounded_md()
+                        .bg(rgb(theme::ROW_ALT))
+                        .hover(|st| st.bg(rgb(theme::SAGE_SOFT)))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.play_explore_move(s, d, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(san),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(name),
+                        ),
+                );
+            }
+        }
+
+        let engine_best_el = if let Some(uci) = engine_best_uci {
+            let arrow = parse_uci_move(&uci);
+            let display_san = arrow
+                .and_then(|(s, d)| {
+                    let b = self.openings.explore.as_ref()?.current_board();
+                    MoveGen::new_legal(&b)
+                        .find(|m| m.get_source() == s && m.get_dest() == d)
+                        .map(|m| game::san_for_move(&b, m))
+                })
+                .unwrap_or_else(|| uci.clone());
+            let mut chip = div()
+                .id("ot-exp-engine-best")
+                .px_3()
+                .py(px(6.0))
+                .rounded_md()
+                .bg(rgb(theme::SAGE_SOFT))
+                .hover(|st| st.bg(rgb(0xcce2c8)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(theme::ACCENT))
+                .child("Engine best")
+                .child(display_san);
+            if let Some((s, d)) = arrow {
+                chip = chip.cursor_pointer().on_click(cx.listener(move |app, _, _, cx| {
+                    app.play_explore_move(s, d, cx);
+                }));
+            }
+            chip.into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("Evaluating…")
+                .into_any_element()
+        };
 
         div()
-            .id("ot-lesson-page")
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .h_full()
+            .flex_shrink_0()
+            .w(px(262.0))
+            .p_4()
+            .rounded_xl()
+            .bg(rgb(theme::CARD_BG))
+            .border_1()
+            .border_color(rgb(theme::CARD_BORDER))
             .flex()
             .flex_col()
-            .on_click(cx.listener(|app, _, _, cx| {
-                if app.openings.menu_open {
-                    app.openings.menu_open = false;
-                    cx.notify();
-                }
-            }))
-            .child(top_bar)
+            .gap_3()
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .p_5()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(rgb(0xdde8f5))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x285680))
+                            .child("Exploring"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("No mistakes counted"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("ot-exp-undo")
+                            .flex_1()
+                            .py(px(6.0))
+                            .rounded_md()
+                            .bg(rgb(theme::SURFACE_MUTED))
+                            .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| app.explore_undo(cx)))
+                            .child("Undo"),
+                    )
+                    .child(
+                        div()
+                            .id("ot-exp-reset")
+                            .flex_1()
+                            .py(px(6.0))
+                            .rounded_md()
+                            .bg(rgb(theme::SURFACE_MUTED))
+                            .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| app.explore_reset(cx)))
+                            .child("Reset"),
+                    ),
+            )
+            .child(engine_best_el)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child("Book continuations"),
+                    )
+                    .child(book_section),
+            )
+            .child(
+                div()
+                    .id("ot-exp-back")
+                    .w_full()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(rgb(theme::ACCENT))
+                    .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+                    .flex()
                     .items_center()
                     .justify_center()
-                    .gap_6()
-                    .child(grid)
-                    .child(slim_panel),
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::ACCENT_TEXT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| app.exit_explore_mode(cx)))
+                    .child("Back to lesson"),
             )
             .into_any_element()
+    }
+}
+
+fn eval_cp_for_side(analysis: &engine::Analysis, side: Color) -> i32 {
+    let white_cp = if let Some(mate) = analysis.white_mate_in {
+        if mate > 0 { 1000 } else { -1000 }
+    } else if let Some(term) = analysis.terminal {
+        match term {
+            engine::TerminalResult::WhiteWins => 1000,
+            engine::TerminalResult::BlackWins => -1000,
+            engine::TerminalResult::Draw => 0,
+        }
+    } else {
+        analysis.white_score_cp.unwrap_or(0)
+    };
+    if side == Color::White {
+        white_cp
+    } else {
+        -white_cp
     }
 }
 
@@ -1465,7 +2833,8 @@ fn progress_ring(fraction: f32) -> impl IntoElement {
                 move |bounds, _, window, _| {
                     let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
                     let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
-                    let r = (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) / 2.0) - 4.0;
+                    let r =
+                        (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) / 2.0) - 4.0;
                     let segments = 32;
                     let track_pts: Vec<_> = (0..segments)
                         .map(|i| {
