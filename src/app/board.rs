@@ -6,7 +6,10 @@ use gpui::{
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
     div, img, px, rgb, rgba,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 impl ReviewApp {
     pub(super) fn board(
@@ -67,16 +70,21 @@ impl ReviewApp {
                     }
                     _ => div().into_any_element(),
                 };
-                let square = div()
+                let is_dragging = self.drag_position.is_some();
+                let mut square = div()
                     .id(format!("square-{square_id}"))
                     .relative()
                     .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(square_color))
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.82))
+                    .bg(rgb(square_color));
+                square = if is_dragging {
+                    square.cursor_grabbing()
+                } else {
+                    square.cursor_pointer().hover(|style| style.opacity(0.92))
+                };
+                let square = square
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, event: &MouseDownEvent, _, cx| {
@@ -464,24 +472,38 @@ mod side_line_tests {
 }
 
 pub(super) fn piece_token(piece: Piece, side: Color, piece_size: f32) -> impl IntoElement {
-    let image: &[u8] = match (side, piece) {
-        (Color::White, Piece::King) => include_bytes!("../../assets/pieces/wK.svg"),
-        (Color::White, Piece::Queen) => include_bytes!("../../assets/pieces/wQ.svg"),
-        (Color::White, Piece::Rook) => include_bytes!("../../assets/pieces/wR.svg"),
-        (Color::White, Piece::Bishop) => include_bytes!("../../assets/pieces/wB.svg"),
-        (Color::White, Piece::Knight) => include_bytes!("../../assets/pieces/wN.svg"),
-        (Color::White, Piece::Pawn) => include_bytes!("../../assets/pieces/wP.svg"),
-        (Color::Black, Piece::King) => include_bytes!("../../assets/pieces/bK.svg"),
-        (Color::Black, Piece::Queen) => include_bytes!("../../assets/pieces/bQ.svg"),
-        (Color::Black, Piece::Rook) => include_bytes!("../../assets/pieces/bR.svg"),
-        (Color::Black, Piece::Bishop) => include_bytes!("../../assets/pieces/bB.svg"),
-        (Color::Black, Piece::Knight) => include_bytes!("../../assets/pieces/bN.svg"),
-        (Color::Black, Piece::Pawn) => include_bytes!("../../assets/pieces/bP.svg"),
+    static CACHE: OnceLock<[Arc<Image>; 12]> = OnceLock::new();
+    let images = CACHE.get_or_init(|| {
+        let make = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
+        [
+            make(include_bytes!("../../assets/pieces/wK.svg")),
+            make(include_bytes!("../../assets/pieces/wQ.svg")),
+            make(include_bytes!("../../assets/pieces/wR.svg")),
+            make(include_bytes!("../../assets/pieces/wB.svg")),
+            make(include_bytes!("../../assets/pieces/wN.svg")),
+            make(include_bytes!("../../assets/pieces/wP.svg")),
+            make(include_bytes!("../../assets/pieces/bK.svg")),
+            make(include_bytes!("../../assets/pieces/bQ.svg")),
+            make(include_bytes!("../../assets/pieces/bR.svg")),
+            make(include_bytes!("../../assets/pieces/bB.svg")),
+            make(include_bytes!("../../assets/pieces/bN.svg")),
+            make(include_bytes!("../../assets/pieces/bP.svg")),
+        ]
+    });
+    let piece_idx = match piece {
+        Piece::King => 0,
+        Piece::Queen => 1,
+        Piece::Rook => 2,
+        Piece::Bishop => 3,
+        Piece::Knight => 4,
+        Piece::Pawn => 5,
     };
-    img(Arc::new(Image::from_bytes(
-        ImageFormat::Svg,
-        image.to_vec(),
-    )))
-    .w(px(piece_size))
-    .h(px(piece_size))
+    let idx = if side == Color::White {
+        piece_idx
+    } else {
+        piece_idx + 6
+    };
+    img(Arc::clone(&images[idx]))
+        .w(px(piece_size))
+        .h(px(piece_size))
 }

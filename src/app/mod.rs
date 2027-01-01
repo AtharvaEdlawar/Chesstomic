@@ -137,18 +137,21 @@ impl Render for ReviewApp {
                 .child(self.player_bar(&self.game.white, Color::White, &material, board_size)),
         );
 
-        let lesson_board_size = (viewport_width - sidebar_width - 248.0 - 96.0)
-            .min(viewport_height - 130.0)
-            .clamp(240.0, 680.0);
+        let openings_content_w = (viewport_width - sidebar_width).max(320.0);
+        let (lesson_board_size, lesson_right_width) = self
+            .openings
+            .lesson_layout(openings_content_w, viewport_height);
         let drag_piece_size = if self.active_page == AppPage::Openings {
-            self.openings.lesson_board_size(lesson_board_size) / 8.0 * 0.93
+            lesson_board_size / 8.0 * 0.93
         } else {
             piece_size
         };
 
         let main_content = match self.active_page {
             AppPage::Dashboard => self.dashboard_view(cx).into_any_element(),
-            AppPage::Openings => self.openings_view(lesson_board_size, cx).into_any_element(),
+            AppPage::Openings => self
+                .openings_view(lesson_board_size, lesson_right_width, cx)
+                .into_any_element(),
             AppPage::Analysis => div()
                 .flex_1()
                 .min_w(px(0.0))

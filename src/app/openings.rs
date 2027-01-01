@@ -132,12 +132,14 @@ pub(super) struct OpeningTrainerState {
     pub search_focused: bool,
     menu_open: bool,
     pub selected_square: Option<Square>,
+    suppress_deselect: Option<Square>,
     waiting_for_timer: bool,
     timer_epoch: u64,
     slide_anim: Option<SlideAnimation>,
     next_anim_id: u64,
     status_override: Option<(String, bool)>,
     opening_all_done: bool,
+    line_details_expanded: bool,
 
     // 1. Completion overlay
     completion_overlay: Option<CompletionOverlay>,
@@ -172,12 +174,14 @@ impl Default for OpeningTrainerState {
             search_focused: false,
             menu_open: false,
             selected_square: None,
+            suppress_deselect: None,
             waiting_for_timer: false,
             timer_epoch: 0,
             slide_anim: None,
             next_anim_id: 1,
             status_override: None,
             opening_all_done: false,
+            line_details_expanded: true,
             completion_overlay: None,
             show_eval_bar: true,
             lesson_eval: None,
@@ -200,9 +204,13 @@ impl OpeningTrainerState {
         self.tree.line_by_id(id)
     }
 
-    pub fn lesson_board_size(&self, viewport_board_size: f32) -> f32 {
-        let eval_bar_space = if self.show_eval_bar { 38.0 } else { 0.0 };
-        (viewport_board_size - eval_bar_space).clamp(240.0, 660.0)
+    pub fn lesson_layout(&self, content_w: f32, content_h: f32) -> (f32, f32) {
+        let right_w = (content_w * 0.30).clamp(280.0, 440.0);
+        let eval_bar_space = if self.show_eval_bar { 50.0 } else { 0.0 };
+        let max_board_w = content_w - 40.0 - right_w - 18.0 - 32.0 - 22.0 - eval_bar_space;
+        let max_board_h = content_h - 264.0;
+        let board_size = max_board_w.min(max_board_h).clamp(260.0, 860.0);
+        (board_size, right_w)
     }
 
     pub fn active_display_board(&self) -> Option<Board> {
@@ -445,6 +453,35 @@ impl ReviewApp {
         }
     }
 
+    fn toggle_line_details(&mut self, cx: &mut Context<Self>) {
+        self.openings.line_details_expanded = !self.openings.line_details_expanded;
+        cx.notify();
+    }
+
+    fn bottom_line_primary_action(&mut self, cx: &mut Context<Self>) {
+        if self.openings.explore.is_some() {
+            self.exit_explore_mode(cx);
+            return;
+        }
+        if self.openings.waiting_for_timer || self.openings.completion_overlay.is_some() {
+            return;
+        }
+        let Some(line) = self.openings.current_line() else {
+            return;
+        };
+        if !self.openings.session.is_player_turn(line) {
+            return;
+        }
+        if self.openings.session.mode == TrainerMode::Learn {
+            let ply = self.openings.session.current_ply;
+            if let Some(&mv) = line.moves.get(ply) {
+                self.attempt_opening_move(mv.get_source(), mv.get_dest(), true, cx);
+            }
+        } else {
+            self.reveal_opening_hint(cx);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 2. Background Live Evaluation Bar (cancels stale searches immediately)
     // -----------------------------------------------------------------------
@@ -598,6 +635,7 @@ impl ReviewApp {
         &mut self,
         source: Square,
         destination: Square,
+        animate: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(explore) = &mut self.openings.explore else {
@@ -619,7 +657,9 @@ impl ReviewApp {
         explore.moves.push(chosen);
         explore.positions.push(next_board);
         explore.selected_square = None;
-        self.trigger_slide_animation(chosen, board, false, cx);
+        if animate {
+            self.trigger_slide_animation(chosen, board, false, cx);
+        }
         self.start_lesson_eval(cx);
         cx.notify();
         true
@@ -1061,6 +1101,7 @@ impl ReviewApp {
         cx: &mut Context<Self>,
     ) {
         self.openings.menu_open = false;
+        self.openings.suppress_deselect = None;
         self.drag_source = None;
         self.drag_start_position = None;
         self.drag_position = None;
@@ -1070,9 +1111,13 @@ impl ReviewApp {
         if let Some(explore) = &mut self.openings.explore {
             let board = explore.current_board();
             if board.color_on(square) == Some(board.side_to_move()) {
+                let was_selected = explore.selected_square == Some(square);
                 self.drag_source = Some(square);
                 self.drag_start_position = Some(position);
                 explore.selected_square = Some(square);
+                if !was_selected {
+                    self.openings.suppress_deselect = Some(square);
+                }
                 cx.notify();
             }
             return;
@@ -1085,9 +1130,13 @@ impl ReviewApp {
         }
         let board = self.openings.session.current_board(line);
         if board.color_on(square) == Some(self.openings.session.player_color) {
+            let was_selected = self.openings.selected_square == Some(square);
             self.drag_source = Some(square);
             self.drag_start_position = Some(position);
             self.openings.selected_square = Some(square);
+            if !was_selected {
+                self.openings.suppress_deselect = Some(square);
+            }
             cx.notify();
         }
     }
@@ -1102,17 +1151,19 @@ impl ReviewApp {
             cx.notify();
             return;
         }
+        self.openings.suppress_deselect = None;
         if self.openings.explore.is_some() {
-            self.play_explore_move(source, destination, cx);
+            self.play_explore_move(source, destination, false, cx);
             return;
         }
-        self.attempt_opening_move(source, destination, cx);
+        self.attempt_opening_move(source, destination, false, cx);
     }
 
     fn attempt_opening_move(
         &mut self,
         source: Square,
         destination: Square,
+        animate: bool,
         cx: &mut Context<Self>,
     ) {
         if self.openings.waiting_for_timer || self.openings.completion_overlay.is_some() {
@@ -1148,7 +1199,9 @@ impl ReviewApp {
                     line.positions.get(ply_before + 1),
                 ) {
                     audio::play(move_sound(before, mv, after));
-                    self.trigger_slide_animation(mv, before, false, cx);
+                    if animate {
+                        self.trigger_slide_animation(mv, before, false, cx);
+                    }
                 }
                 self.start_lesson_eval(cx);
                 if self.openings.session.is_finished(line) {
@@ -1177,6 +1230,7 @@ impl ReviewApp {
 
     fn click_opening_square(&mut self, square: Square, cx: &mut Context<Self>) {
         self.openings.menu_open = false;
+        let suppress = self.openings.suppress_deselect.take() == Some(square);
         if self.openings.waiting_for_timer || self.openings.completion_overlay.is_some() {
             return;
         }
@@ -1184,10 +1238,12 @@ impl ReviewApp {
             let board = explore.current_board();
             if let Some(source) = explore.selected_square {
                 if source == square {
-                    if let Some(ex) = &mut self.openings.explore {
-                        ex.selected_square = None;
+                    if !suppress {
+                        if let Some(ex) = &mut self.openings.explore {
+                            ex.selected_square = None;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                     return;
                 }
                 if board.color_on(square) == Some(board.side_to_move()) {
@@ -1197,7 +1253,7 @@ impl ReviewApp {
                     cx.notify();
                     return;
                 }
-                self.play_explore_move(source, square, cx);
+                self.play_explore_move(source, square, true, cx);
             } else if board.color_on(square) == Some(board.side_to_move()) {
                 if let Some(ex) = &mut self.openings.explore {
                     ex.selected_square = Some(square);
@@ -1218,8 +1274,10 @@ impl ReviewApp {
 
         if let Some(source) = self.openings.selected_square {
             if source == square {
-                self.openings.selected_square = None;
-                cx.notify();
+                if !suppress {
+                    self.openings.selected_square = None;
+                    cx.notify();
+                }
                 return;
             }
             if board.color_on(square) == Some(player_color) {
@@ -1227,7 +1285,7 @@ impl ReviewApp {
                 cx.notify();
                 return;
             }
-            self.attempt_opening_move(source, square, cx);
+            self.attempt_opening_move(source, square, true, cx);
         } else if board.color_on(square) == Some(player_color) {
             self.openings.selected_square = Some(square);
             cx.notify();
@@ -1236,13 +1294,14 @@ impl ReviewApp {
 
     pub(super) fn openings_view(
         &self,
-        viewport_board_size: f32,
+        board_size: f32,
+        right_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         match self.openings.screen {
             TrainerScreen::Home => self.openings_home_view(cx).into_any_element(),
             TrainerScreen::Lesson => self
-                .openings_lesson_view(viewport_board_size, cx)
+                .openings_lesson_view(board_size, right_width, cx)
                 .into_any_element(),
         }
     }
@@ -1668,7 +1727,8 @@ impl ReviewApp {
     // -----------------------------------------------------------------------
     fn openings_lesson_view(
         &self,
-        viewport_board_size: f32,
+        board_size: f32,
+        right_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(line) = self.openings.current_line() else {
@@ -1677,7 +1737,6 @@ impl ReviewApp {
         let session = &self.openings.session;
         let flipped = session.player_color == Color::Black;
         let exploring = self.openings.explore.is_some();
-        let board_size = self.openings.lesson_board_size(viewport_board_size);
         let piece_size = board_size / 8.0 * 0.93;
         let board = self
             .openings
@@ -1689,10 +1748,10 @@ impl ReviewApp {
             .iter()
             .filter(|l| self.openings.progress.is_completed(&l.id, session.player_color))
             .count();
-        let line_frac = if line.moves.is_empty() {
-            1.0
+        let family_frac = if family_lines.is_empty() {
+            0.0
         } else {
-            session.current_ply as f32 / line.moves.len() as f32
+            family_done as f32 / family_lines.len() as f32
         };
 
         let last_move = if let Some(explore) = &self.openings.explore {
@@ -1780,6 +1839,7 @@ impl ReviewApp {
                     }
                     _ => div().into_any_element(),
                 };
+                let is_dragging = self.drag_position.is_some();
                 let mut sq_div = div()
                     .id(SharedString::from(format!("op-sq-{square}")))
                     .relative()
@@ -1787,8 +1847,13 @@ impl ReviewApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(square_color))
-                    .cursor_pointer()
+                    .bg(rgb(square_color));
+                sq_div = if is_dragging {
+                    sq_div.cursor_grabbing()
+                } else {
+                    sq_div.cursor_pointer()
+                };
+                sq_div = sq_div
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, event: &MouseDownEvent, _, cx| {
@@ -1915,15 +1980,21 @@ impl ReviewApp {
             None
         };
 
-        // Top lesson header with Back button, title, progress bar, and ⋯ menu.
+        // Top lesson header matching mockup: cream bordered Back, large title + subtitle,
+        // Practice Progress bar + ratio, and bordered ⋯ menu button.
         let mut menu_wrap = div().relative().child(
             div()
                 .id("ot-lesson-menu-btn")
-                .px_3()
-                .py(px(5.0))
-                .rounded_md()
-                .bg(rgb(theme::SURFACE_MUTED))
+                .w(px(34.0))
+                .h(px(32.0))
+                .rounded_lg()
+                .bg(rgb(theme::ROW_ALT))
+                .border_1()
+                .border_color(rgb(theme::CARD_BORDER))
                 .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_sm()
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(rgb(theme::TEXT_PRIMARY))
@@ -1944,7 +2015,7 @@ impl ReviewApp {
             menu_wrap = menu_wrap.child(
                 div()
                     .absolute()
-                    .top(px(36.0))
+                    .top(px(38.0))
                     .right_0()
                     .w(px(176.0))
                     .rounded_lg()
@@ -1988,16 +2059,18 @@ impl ReviewApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_4()
                     .min_w(px(0.0))
                     .child(
                         div()
                             .id("ot-back-btn")
                             .flex_shrink_0()
                             .px_3()
-                            .py(px(5.0))
-                            .rounded_md()
-                            .bg(rgb(theme::SURFACE_MUTED))
+                            .py(px(6.0))
+                            .rounded_lg()
+                            .bg(rgb(theme::ROW_ALT))
+                            .border_1()
+                            .border_color(rgb(theme::CARD_BORDER))
                             .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2012,11 +2085,12 @@ impl ReviewApp {
                         div()
                             .flex()
                             .flex_col()
+                            .gap(px(1.0))
                             .min_w(px(0.0))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_sm()
+                                    .text_lg()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .child(line.family.clone()),
@@ -2039,38 +2113,137 @@ impl ReviewApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_4()
                     .child(
                         div()
-                            .w(px(140.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(rgb(theme::SURFACE_MUTED))
-                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
                             .child(
                                 div()
-                                    .h_full()
-                                    .w(relative(line_frac.clamp(0.0, 1.0)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child("Practice Progress"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!("{} / {}", family_done, family_lines.len())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(176.0))
+                                    .h(px(7.0))
                                     .rounded_full()
-                                    .bg(rgb(theme::ACCENT)),
+                                    .bg(rgb(theme::SURFACE_MUTED))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(family_frac.clamp(0.0, 1.0)))
+                                            .rounded_full()
+                                            .bg(rgb(theme::ACCENT)),
+                                    ),
                             ),
                     )
                     .child(menu_wrap),
             );
 
-        let slim_panel = if exploring {
+        // Rank coordinates (left of board) and file coordinates (below board).
+        let rank_labels = div()
+            .h(px(board_size))
+            .w(px(16.0))
+            .flex()
+            .flex_col()
+            .children((0..8).map(|row| {
+                let rank_idx = if flipped { row } else { 7 - row };
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(format!("{}", rank_idx + 1))
+            }));
+        let file_labels = div()
+            .w(px(board_size))
+            .h(px(20.0))
+            .flex()
+            .children((0..8).map(|col| {
+                let file_idx = if flipped { 7 - col } else { col };
+                let ch = (b'a' + file_idx as u8) as char;
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(ch.to_string())
+            }));
+
+        let board_and_coords = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(div().flex().items_center().gap(px(6.0)).child(rank_labels).child(grid))
+            .child(div().flex().child(div().w(px(22.0))).child(file_labels));
+
+        let mut board_card_inner = div().flex().items_start().gap_3();
+        if let Some(eval_bar) = eval_bar_el {
+            board_card_inner = board_card_inner.child(eval_bar);
+        }
+        board_card_inner = board_card_inner.child(board_and_coords);
+
+        let board_card = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .p_4()
+            .rounded_2xl()
+            .bg(rgb(theme::CARD_BG))
+            .border_1()
+            .border_color(rgb(theme::CARD_BORDER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(board_card_inner);
+
+        let primary_card = if exploring {
             self.explore_side_panel(book_continuations, engine_best_uci, cx)
                 .into_any_element()
         } else {
             self.lesson_side_panel(line, &progress, family_done, family_lines.len(), cx)
                 .into_any_element()
         };
+        let details_card = self.line_details_card(line, cx);
 
-        let mut board_with_eval = div().flex().items_center().gap_2();
-        if let Some(eval_bar) = eval_bar_el {
-            board_with_eval = board_with_eval.child(eval_bar);
-        }
-        board_with_eval = board_with_eval.child(grid);
+        let right_column = div()
+            .id("ot-right-col")
+            .flex_shrink_0()
+            .w(px(right_width))
+            .h_full()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(primary_card)
+            .child(details_card);
+
+        let bottom_line_card = self.bottom_line_card(line, cx);
 
         div()
             .id("ot-lesson-page")
@@ -2089,17 +2262,28 @@ impl ReviewApp {
             .child(top_bar)
             .child(
                 div()
+                    .id("ot-lesson-body")
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .p_5()
+                    .px_5()
+                    .py_4()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap_6()
-                    .child(board_with_eval)
-                    .child(slim_panel),
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .items_stretch()
+                            .gap_4()
+                            .child(board_card)
+                            .child(right_column),
+                    )
+                    .child(div().flex_shrink_0().w_full().child(bottom_line_card)),
             )
             .into_any_element()
     }
@@ -2119,7 +2303,11 @@ impl ReviewApp {
             .unwrap_or_else(|| "--".into());
         let anim_id = format!("ot-eval-bar-{}", self.openings.lesson_eval_anim_id);
 
-        // Standard: White at bottom, Black at top. Flipped (playing Black): White at top, Black at bottom!
+        // Capsule bar height leaves room for the floating score pill above it.
+        let pill_area_h = 22.0;
+        let bar_h = (board_size - pill_area_h).max(160.0);
+
+        // Standard: White at bottom, Black at top. Flipped (playing Black): White at top, Black at bottom.
         let (top_color, bottom_color, top_frac_from, top_frac_to) = if flipped {
             (theme::EVAL_WHITE, theme::EVAL_BLACK, from_adv, white_adv)
         } else {
@@ -2130,58 +2318,53 @@ impl ReviewApp {
                 1.0 - white_adv,
             )
         };
-        let label_on_top = if flipped {
-            white_adv >= 0.5
-        } else {
-            white_adv < 0.5
-        };
-        let label_color = if label_on_top == flipped {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::EVAL_WHITE
-        };
 
-        let mut bar = div()
-            .relative()
-            .w(px(28.0))
+        div()
+            .w(px(38.0))
             .h(px(board_size))
-            .rounded_sm()
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(theme::EVAL_BORDER))
-            .bg(rgb(bottom_color))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
             .child(
                 div()
-                    .id("ot-eval-top-seg")
-                    .w_full()
-                    .h(px(board_size * top_frac_from))
-                    .bg(rgb(top_color))
-                    .with_animation(
-                        anim_id,
-                        Animation::new(Duration::from_millis(320)).with_easing(ease_in_out),
-                        move |el, phase| {
-                            let f = top_frac_from + (top_frac_to - top_frac_from) * phase;
-                            el.h(px(board_size * f))
-                        },
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded_md()
+                    .bg(rgb(theme::ROW_ALT))
+                    .border_1()
+                    .border_color(rgb(theme::CARD_BORDER))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child(score_text),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(22.0))
+                    .h(px(bar_h))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(theme::CARD_BORDER))
+                    .bg(rgb(bottom_color))
+                    .child(
+                        div()
+                            .id("ot-eval-top-seg")
+                            .w_full()
+                            .h(px(bar_h * top_frac_from))
+                            .bg(rgb(top_color))
+                            .with_animation(
+                                anim_id,
+                                Animation::new(Duration::from_millis(320)).with_easing(ease_in_out),
+                                move |el, phase| {
+                                    let f = top_frac_from + (top_frac_to - top_frac_from) * phase;
+                                    el.h(px(bar_h * f))
+                                },
+                            ),
                     ),
-            );
-
-        let score_badge = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .text_xs()
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(rgb(label_color))
-            .child(score_text);
-        bar = bar.child(if label_on_top {
-            score_badge.top(px(4.0))
-        } else {
-            score_badge.bottom(px(4.0))
-        });
-        bar
+            )
     }
 
     fn completion_overlay_element(
@@ -2362,16 +2545,37 @@ impl ReviewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let session = &self.openings.session;
-        let (instruction, is_error) = if let Some((msg, err)) = &self.openings.status_override {
-            (msg.clone(), *err)
+        let (instruction, subtitle, is_error) = if let Some((msg, err)) = &self.openings.status_override {
+            let sub = if *err {
+                "Try again, or tap Why? to see the engine reply."
+            } else {
+                "Follow the highlighted arrow to continue."
+            };
+            (msg.clone(), sub, *err)
         } else if self.openings.opening_all_done {
-            ("Opening complete!".into(), false)
+            (
+                "Opening complete!".into(),
+                "Every variation in this opening is mastered.",
+                false,
+            )
         } else if !session.is_player_turn(line) {
-            ("Opponent's turn…".into(), false)
+            (
+                "Opponent's turn…".into(),
+                "Watch the reply before making your next move.",
+                false,
+            )
         } else if session.mode == TrainerMode::Learn {
-            ("Play the highlighted move".into(), false)
+            (
+                "Play the highlighted move".into(),
+                "Follow the arrow to learn this line step by step.",
+                false,
+            )
         } else {
-            ("Play from memory".into(), false)
+            (
+                "Play from memory".into(),
+                "Reproduce the next move in this opening line from memory.",
+                false,
+            )
         };
 
         let phase_label = if self.openings.opening_all_done || progress.completed {
@@ -2393,29 +2597,28 @@ impl ReviewApp {
         let mut hint_btn = div()
             .id("ot-hint-btn")
             .flex_1()
-            .py(px(9.0))
+            .py(px(10.0))
             .rounded_lg()
-            .border_1()
-            .border_color(rgb(theme::CARD_BORDER))
             .bg(rgb(if can_hint {
-                theme::SURFACE_MUTED
+                theme::ACCENT
             } else {
-                theme::ROW_ALT
+                theme::SURFACE_MUTED
             }))
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(6.0))
             .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(if can_hint {
-                theme::TEXT_PRIMARY
+                theme::ACCENT_TEXT
             } else {
                 theme::TEXT_MUTED
             }))
-            .child("Hint");
+            .child(if can_hint { "Hint" } else { "Hint" });
         if can_hint {
             hint_btn = hint_btn
-                .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
                 .cursor_pointer()
                 .on_click(cx.listener(|app, _, _, cx| app.reveal_opening_hint(cx)));
         }
@@ -2423,13 +2626,13 @@ impl ReviewApp {
         let mut explore_btn = div()
             .id("ot-explore-btn")
             .flex_1()
-            .py(px(9.0))
+            .py(px(10.0))
             .rounded_lg()
             .border_1()
             .border_color(rgb(if can_explore {
-                theme::ACCENT
-            } else {
                 theme::CARD_BORDER
+            } else {
+                theme::CARD_DIVIDER
             }))
             .bg(rgb(if can_explore {
                 theme::CARD_BG
@@ -2439,26 +2642,52 @@ impl ReviewApp {
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(6.0))
             .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(if can_explore {
-                theme::ACCENT
+                theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_MUTED
             }))
             .child("Explore");
         if can_explore {
             explore_btn = explore_btn
-                .hover(|s| s.bg(rgb(theme::SAGE_SOFT)))
+                .hover(|s| s.bg(rgb(theme::SAGE_SOFT)).border_color(rgb(theme::SAGE_SELECTED_BORDER)))
                 .cursor_pointer()
                 .on_click(cx.listener(|app, _, _, cx| app.enter_explore_mode(cx)));
         }
 
-        let mut panel = div()
+        let target_badge = div()
             .flex_shrink_0()
-            .w(px(252.0))
+            .w(px(22.0))
+            .h(px(22.0))
+            .rounded_full()
+            .border_2()
+            .border_color(rgb(if is_error {
+                theme::ERROR_TEXT
+            } else {
+                theme::ACCENT
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .rounded_full()
+                    .bg(rgb(if is_error {
+                        theme::ERROR_TEXT
+                    } else {
+                        theme::ACCENT
+                    })),
+            );
+
+        let mut panel = div()
+            .w_full()
             .p_5()
-            .rounded_xl()
+            .rounded_2xl()
             .bg(rgb(theme::CARD_BG))
             .border_1()
             .border_color(rgb(theme::CARD_BORDER))
@@ -2472,8 +2701,8 @@ impl ReviewApp {
                     .justify_between()
                     .child(
                         div()
-                            .px_2()
-                            .py(px(2.0))
+                            .px(px(10.0))
+                            .py(px(3.0))
                             .rounded_full()
                             .bg(rgb(theme::SAGE_SOFT))
                             .text_xs()
@@ -2484,49 +2713,103 @@ impl ReviewApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("{family_done}/{family_total}")),
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("{family_done} / {family_total}")),
                     ),
             )
             .child(
                 div()
-                    .min_h(px(44.0))
                     .flex()
-                    .items_center()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(if is_error {
-                        theme::ERROR_TEXT
-                    } else {
-                        theme::TEXT_PRIMARY
-                    }))
-                    .child(instruction),
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(target_badge)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(if is_error {
+                                        theme::ERROR_TEXT
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    }))
+                                    .child(instruction),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(subtitle),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .children((0..CLEAN_RUNS_TO_COMPLETE).map(|idx| {
-                        let filled = progress.completed || idx < progress.clean_streak;
+                    .justify_between()
+                    .pt(px(2.0))
+                    .child(
                         div()
-                            .w(px(10.0))
-                            .h(px(10.0))
-                            .rounded_full()
-                            .bg(rgb(if filled {
-                                theme::ACCENT
-                            } else {
-                                theme::SURFACE_MUTED
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .children((0..CLEAN_RUNS_TO_COMPLETE).map(|idx| {
+                                let filled = progress.completed || idx < progress.clean_streak;
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded_full()
+                                    .bg(rgb(if filled {
+                                        theme::SAGE_SOFT
+                                    } else {
+                                        theme::ROW_ALT
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if filled {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::CARD_BORDER
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::ACCENT))
+                                    .child(if filled { "✓" } else { "" })
                             }))
-                    }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Clean runs"),
+                            ),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("clean runs"),
+                            .child(format!(
+                                "{}/{}",
+                                if progress.completed {
+                                    CLEAN_RUNS_TO_COMPLETE
+                                } else {
+                                    progress.clean_streak
+                                },
+                                CLEAN_RUNS_TO_COMPLETE
+                            )),
                     ),
             )
-            .child(div().flex().gap_2().child(hint_btn).child(explore_btn));
+            .child(div().flex().gap_2().pt(px(2.0)).child(hint_btn).child(explore_btn));
 
         // 4. "Why?" button after a mistake.
         if has_mistake {
@@ -2605,7 +2888,7 @@ impl ReviewApp {
                         .flex()
                         .flex_col()
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.play_explore_move(s, d, cx);
+                            app.play_explore_move(s, d, true, cx);
                         }))
                         .child(
                             div()
@@ -2652,7 +2935,7 @@ impl ReviewApp {
                 .child(display_san);
             if let Some((s, d)) = arrow {
                 chip = chip.cursor_pointer().on_click(cx.listener(move |app, _, _, cx| {
-                    app.play_explore_move(s, d, cx);
+                    app.play_explore_move(s, d, true, cx);
                 }));
             }
             chip.into_any_element()
@@ -2665,10 +2948,9 @@ impl ReviewApp {
         };
 
         div()
-            .flex_shrink_0()
-            .w(px(262.0))
-            .p_4()
-            .rounded_xl()
+            .w_full()
+            .p_5()
+            .rounded_2xl()
             .bg(rgb(theme::CARD_BG))
             .border_1()
             .border_color(rgb(theme::CARD_BORDER))
@@ -2774,6 +3056,364 @@ impl ReviewApp {
             )
             .into_any_element()
     }
+
+    fn line_details_card(&self, line: &OpeningLine, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let expanded = self.openings.line_details_expanded;
+        let player_color = self.openings.session.player_color;
+
+        let mut card = div()
+            .w_full()
+            .p_5()
+            .rounded_2xl()
+            .bg(rgb(theme::CARD_BG))
+            .border_1()
+            .border_color(rgb(theme::CARD_BORDER))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .id("ot-line-details-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_line_details(cx)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("Line Details"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(if expanded { "▴" } else { "▾" }),
+                    ),
+            );
+
+        if expanded {
+            let detail_row = |label: &'static str, value: String, extra_dot: bool| {
+                let mut val = div().flex().items_center().gap_2().min_w(px(0.0));
+                if extra_dot {
+                    val = val.child(side_dot_clone(player_color));
+                }
+                val = val.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child(value),
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py(px(4.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(label),
+                    )
+                    .child(val)
+            };
+            card = card.child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::CARD_DIVIDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(detail_row("Opening", line.family.clone(), false))
+                    .child(detail_row("Variation", line.variation.clone(), false))
+                    .child(detail_row("ECO", line.eco.clone(), false))
+                    .child(detail_row(
+                        "Side to play",
+                        color_label(player_color).to_string(),
+                        true,
+                    )),
+            );
+        }
+        card
+    }
+
+    fn bottom_line_card(&self, line: &OpeningLine, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let session = &self.openings.session;
+        let exploring = self.openings.explore.is_some();
+        let total_plies = line.san_moves.len();
+        let current_ply = session.current_ply;
+        // In Practice mode, only show moves already played so upcoming answers are not spoiled.
+        let visible_plies = if exploring {
+            total_plies.min(current_ply)
+        } else if session.mode == TrainerMode::Practice {
+            current_ply
+        } else {
+            total_plies
+        };
+
+        let mut strip = div()
+            .id("ot-bottom-line-strip")
+            .flex_1()
+            .min_w(px(0.0))
+            .px_4()
+            .py(px(9.0))
+            .rounded_lg()
+            .bg(rgb(theme::ROW_ALT))
+            .border_1()
+            .border_color(rgb(theme::CARD_DIVIDER))
+            .flex()
+            .items_center()
+            .gap_3()
+            .overflow_x_scroll();
+
+        if visible_plies == 0 && !exploring {
+            strip = strip.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(if session.mode == TrainerMode::Practice {
+                        "Your moves will appear here as you play…"
+                    } else {
+                        "Start of line"
+                    }),
+            );
+        } else {
+            let mut idx = 0usize;
+            while idx < visible_plies {
+                let move_num = idx / 2 + 1;
+                let w_san = line.san_moves[idx].clone();
+                let w_is_last = idx + 1 == current_ply && !exploring;
+                let w_is_future = idx >= current_ply && !exploring;
+                let mut pair = div().flex_shrink_0().flex().items_center().gap(px(5.0));
+                if idx % 2 == 0 {
+                    pair = pair.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("{move_num}.")),
+                    );
+                }
+                pair = pair.child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .bg(rgb(if w_is_last {
+                            theme::SAGE_SOFT
+                        } else {
+                            theme::ROW_ALT
+                        }))
+                        .text_xs()
+                        .font_weight(if w_is_last {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(if w_is_future {
+                            theme::TEXT_MUTED
+                        } else {
+                            theme::TEXT_PRIMARY
+                        }))
+                        .child(w_san),
+                );
+                if idx + 1 < visible_plies {
+                    let b_san = line.san_moves[idx + 1].clone();
+                    let b_is_last = idx + 2 == current_ply && !exploring;
+                    let b_is_future = idx + 1 >= current_ply && !exploring;
+                    pair = pair.child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(rgb(if b_is_last {
+                                theme::SAGE_SOFT
+                            } else {
+                                theme::ROW_ALT
+                            }))
+                            .text_xs()
+                            .font_weight(if b_is_last {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if b_is_future {
+                                theme::TEXT_MUTED
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }))
+                            .child(b_san),
+                    );
+                }
+                strip = strip.child(pair);
+                idx += 2;
+            }
+            if session.mode == TrainerMode::Practice && current_ply < total_plies && !exploring {
+                strip = strip.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("…"),
+                );
+            }
+        }
+
+        // Also show explored sideline moves if in Explore mode.
+        if let Some(explore) = &self.openings.explore {
+            if !explore.moves.is_empty() {
+                let mut pos = explore.origin_board;
+                let mut sideline = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .pl_2()
+                    .border_l_1()
+                    .border_color(rgb(theme::CARD_BORDER));
+                for mv in &explore.moves {
+                    let san = game::san_for_move(&pos, *mv);
+                    pos = pos.make_move_new(*mv);
+                    sideline = sideline.child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(rgb(0xdde8f5))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x285680))
+                            .child(san),
+                    );
+                }
+                strip = strip.child(sideline);
+            }
+        }
+
+        let nav_btn = |id: &'static str, glyph: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .w(px(34.0))
+                .h(px(34.0))
+                .rounded_lg()
+                .bg(rgb(if primary {
+                    theme::ACCENT
+                } else {
+                    theme::ROW_ALT
+                }))
+                .border_1()
+                .border_color(rgb(if primary {
+                    theme::ACCENT
+                } else {
+                    theme::CARD_BORDER
+                }))
+                .hover(|s| {
+                    s.bg(rgb(if primary {
+                        theme::ACCENT_HOVER
+                    } else {
+                        theme::SURFACE_HOVER
+                    }))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(if primary {
+                    theme::ACCENT_TEXT
+                } else {
+                    theme::TEXT_PRIMARY
+                }))
+                .cursor_pointer()
+                .child(glyph)
+        };
+
+        div()
+            .w_full()
+            .px_5()
+            .py_4()
+            .rounded_2xl()
+            .bg(rgb(theme::CARD_BG))
+            .border_1()
+            .border_color(rgb(theme::CARD_BORDER))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("Line"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("({total_plies} moves)")),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(strip)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                nav_btn("ot-line-restart", "‹", false)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.restart_opening_line(cx);
+                                    })),
+                            )
+                            .child(
+                                nav_btn("ot-line-action", "▸", true)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.bottom_line_primary_action(cx);
+                                    })),
+                            )
+                            .child(
+                                nav_btn("ot-line-next", "›", false)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.next_opening_line(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn side_dot_clone(player_color: Color) -> impl IntoElement {
+    div()
+        .w(px(10.0))
+        .h(px(10.0))
+        .rounded_full()
+        .bg(rgb(if player_color == Color::White {
+            theme::CARD_BG
+        } else {
+            theme::TEXT_PRIMARY
+        }))
+        .border_1()
+        .border_color(rgb(theme::TEXT_PRIMARY))
 }
 
 fn eval_cp_for_side(analysis: &engine::Analysis, side: Color) -> i32 {
