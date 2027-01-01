@@ -8,6 +8,45 @@ use std::{
 };
 
 pub const CLEAN_RUNS_TO_COMPLETE: u8 = 2;
+pub const AUTO_HINT_AFTER_MISSES: u8 = 2;
+
+pub const POPULAR_OPENINGS: [&str; 6] = [
+    "Italian Game",
+    "Sicilian Defense",
+    "French Defense",
+    "Caro-Kann Defense",
+    "Queen's Gambit",
+    "Ruy Lopez",
+];
+
+/// Chooses the natural player side for an opening (Black for defences, White otherwise).
+pub fn default_color_for_opening(family: &str) -> Color {
+    let lower = family.to_ascii_lowercase();
+    const BLACK_KEYWORDS: [&str; 17] = [
+        "defense",
+        "defence",
+        "countergambit",
+        "indian",
+        "pirc",
+        "caro-kann",
+        "french",
+        "sicilian",
+        "scandinavian",
+        "alekhine",
+        "philidor",
+        "petroff",
+        "modern",
+        "nimzo",
+        "benoni",
+        "slav",
+        "dutch",
+    ];
+    if BLACK_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        Color::Black
+    } else {
+        Color::White
+    }
+}
 
 const OPENINGS_A: &str = include_str!("../assets/openings/a.tsv");
 const OPENINGS_B: &str = include_str!("../assets/openings/b.tsv");
@@ -168,7 +207,95 @@ impl OpeningTree {
         groups.into_iter().collect()
     }
 
+    /// Returns the lines belonging to `family`, sorted by variation/ECO/ID.
+    pub fn lines_in_family(&self, family: &str) -> Vec<&OpeningLine> {
+        let mut list: Vec<&OpeningLine> = self
+            .lines
+            .iter()
+            .filter(|l| l.family == family)
+            .collect();
+        list.sort_by(|a, b| {
+            a.variation
+                .cmp(&b.variation)
+                .then_with(|| a.eco.cmp(&b.eco))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    /// Finds the next uncompleted line in `family` (after `after_id` if given),
+    /// or falls back to the next line in order when every line is completed.
+    pub fn next_line_in_family(
+        &self,
+        family: &str,
+        after_id: Option<&str>,
+        color: Color,
+        progress: &ProgressStore,
+    ) -> Option<&OpeningLine> {
+        let lines = self.lines_in_family(family);
+        if lines.is_empty() {
+            return None;
+        }
+        let start = after_id
+            .and_then(|id| lines.iter().position(|l| l.id == id))
+            .map(|i| (i + 1) % lines.len())
+            .unwrap_or(0);
+        // Prefer the next uncompleted line starting from `start`.
+        for offset in 0..lines.len() {
+            let candidate = lines[(start + offset) % lines.len()];
+            if !progress.is_completed(&candidate.id, color) {
+                return Some(candidate);
+            }
+        }
+        Some(lines[start])
+    }
+
+    /// Returns family matches for the Home search dropdown (matching name or ECO code).
+    pub fn search_families(&self, query: &str, limit: usize) -> Vec<(String, String, usize)> {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut groups: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        for line in &self.lines {
+            let matches = needle.is_empty()
+                || line.family.to_ascii_lowercase().contains(&needle)
+                || line.variation.to_ascii_lowercase().contains(&needle)
+                || line.full_name.to_ascii_lowercase().contains(&needle)
+                || line.eco.to_ascii_lowercase().contains(&needle);
+            if !matches {
+                continue;
+            }
+            let entry = groups
+                .entry(line.family.clone())
+                .or_insert_with(|| (line.eco.clone(), 0));
+            entry.1 += 1;
+            if line.eco < entry.0 {
+                entry.0 = line.eco.clone();
+            }
+        }
+        let mut out: Vec<(String, String, usize)> = groups
+            .into_iter()
+            .map(|(fam, (eco, count))| (fam, eco, count))
+            .collect();
+        if !needle.is_empty() {
+            out.sort_by_key(|(fam, eco, _)| {
+                let fl = fam.to_ascii_lowercase();
+                let el = eco.to_ascii_lowercase();
+                if el == needle {
+                    0
+                } else if fl.starts_with(&needle) {
+                    1
+                } else if el.starts_with(&needle) {
+                    2
+                } else {
+                    3
+                }
+            });
+        }
+        out.truncate(limit);
+        out
+    }
+
     /// Returns the next line after `current_id` in family/variation order (wrapping around).
+    #[allow(dead_code)]
     pub fn next_line_id(&self, current_id: &str, query: &str) -> Option<String> {
         let flat: Vec<&OpeningLine> = self
             .grouped_families(query)
@@ -275,10 +402,30 @@ pub struct LineProgress {
     pub mistakes_total: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpeningFamilySummary {
+    pub family: String,
+    pub completed: usize,
+    pub total: usize,
+    pub preferred_color: Color,
+    pub last_practiced_at: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressStore {
     #[serde(default)]
     entries: HashMap<String, LineProgress>,
+    #[serde(default)]
+    last_practiced: HashMap<String, u64>,
+    #[serde(default)]
+    preferred_colors: HashMap<String, char>,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl ProgressStore {
@@ -299,6 +446,76 @@ impl ProgressStore {
 
     pub fn is_completed(&self, line_id: &str, color: Color) -> bool {
         self.get(line_id, color).completed
+    }
+
+    pub fn preferred_color(&self, family: &str) -> Color {
+        match self.preferred_colors.get(family).copied() {
+            Some('w') => Color::White,
+            Some('b') => Color::Black,
+            _ => default_color_for_opening(family),
+        }
+    }
+
+    pub fn set_preferred_color(&mut self, family: &str, color: Color) {
+        let ch = match color {
+            Color::White => 'w',
+            Color::Black => 'b',
+        };
+        self.preferred_colors.insert(family.to_string(), ch);
+    }
+
+    pub fn touch_family(&mut self, family: &str, color: Color) {
+        let now = unix_now_secs().max(
+            self.last_practiced
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        self.last_practiced.insert(family.to_string(), now);
+        self.set_preferred_color(family, color);
+    }
+
+    /// Returns families that have been started (either via `last_practiced` or
+    /// any saved line progress), sorted most recent first.
+    pub fn started_families(&self, tree: &OpeningTree) -> Vec<OpeningFamilySummary> {
+        let mut by_family: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for line in &tree.lines {
+            let color = self.preferred_color(&line.family);
+            let slot = by_family.entry(line.family.clone()).or_insert((0, 0));
+            slot.1 += 1;
+            if self.is_completed(&line.id, color) {
+                slot.0 += 1;
+            }
+        }
+        let mut out = Vec::new();
+        for (family, (completed, total)) in by_family {
+            let ts = self.last_practiced.get(&family).copied().unwrap_or(0);
+            let has_line_activity = ts > 0
+                || tree
+                    .lines_in_family(&family)
+                    .iter()
+                    .any(|l| {
+                        self.get(&l.id, Color::White).total_runs > 0
+                            || self.get(&l.id, Color::Black).total_runs > 0
+                    });
+            if has_line_activity {
+                out.push(OpeningFamilySummary {
+                    preferred_color: self.preferred_color(&family),
+                    completed,
+                    total,
+                    last_practiced_at: ts,
+                    family,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.last_practiced_at
+                .cmp(&a.last_practiced_at)
+                .then_with(|| a.family.cmp(&b.family))
+        });
+        out
     }
 
     pub fn record_practice_run(
@@ -325,6 +542,7 @@ impl ProgressStore {
         entry.clone()
     }
 
+    #[allow(dead_code)]
     pub fn completed_count_for(&self, color: Color) -> usize {
         let suffix = match color {
             Color::White => "|w",
@@ -400,6 +618,7 @@ pub struct TrainerSession {
     pub mode: TrainerMode,
     pub current_ply: usize,
     pub mistakes: u32,
+    pub misses_on_current_move: u8,
     pub used_hint: bool,
     pub hint_visible: bool,
     pub run_recorded: bool,
@@ -415,6 +634,7 @@ impl Default for TrainerSession {
             mode: TrainerMode::Learn,
             current_ply: 0,
             mistakes: 0,
+            misses_on_current_move: 0,
             used_hint: false,
             hint_visible: false,
             run_recorded: false,
@@ -433,6 +653,7 @@ impl TrainerSession {
     pub fn reset_run(&mut self) {
         self.current_ply = 0;
         self.mistakes = 0;
+        self.misses_on_current_move = 0;
         self.used_hint = false;
         self.hint_visible = false;
         self.run_recorded = false;
@@ -508,13 +729,23 @@ impl TrainerSession {
         };
         if expected.get_source() == source && expected.get_dest() == destination && matches_promo {
             self.current_ply += 1;
+            self.misses_on_current_move = 0;
             self.hint_visible = false;
             self.last_feedback = None;
             self.last_feedback_is_error = false;
             MoveCheckResult::Correct { mv: expected }
         } else {
             self.mistakes = self.mistakes.saturating_add(1);
-            self.last_feedback = Some("Not the book move — try again!".into());
+            self.misses_on_current_move = self.misses_on_current_move.saturating_add(1);
+            if self.mode == TrainerMode::Practice
+                && self.misses_on_current_move >= AUTO_HINT_AFTER_MISSES
+            {
+                self.hint_visible = true;
+                self.used_hint = true;
+                self.last_feedback = Some("Follow the arrow".into());
+            } else {
+                self.last_feedback = Some("Try again".into());
+            }
             self.last_feedback_is_error = true;
             MoveCheckResult::Wrong {
                 expected_hint_available: self.mode == TrainerMode::Practice,
@@ -714,5 +945,52 @@ BAD\tBroken Line\t1. e4 invalid
         assert!(tree.lines.len() > 2000, "expected full lichess openings dataset");
         let italian = tree.grouped_families("Italian Game");
         assert!(!italian.is_empty());
+    }
+
+    #[test]
+    fn picks_black_for_defences_and_white_otherwise() {
+        assert_eq!(super::default_color_for_opening("Italian Game"), Color::White);
+        assert_eq!(super::default_color_for_opening("Queen's Gambit"), Color::White);
+        assert_eq!(super::default_color_for_opening("Sicilian Defense"), Color::Black);
+        assert_eq!(super::default_color_for_opening("Caro-Kann Defense"), Color::Black);
+        assert_eq!(super::default_color_for_opening("King's Indian Defense"), Color::Black);
+    }
+
+    #[test]
+    fn shows_arrow_automatically_after_two_misses_in_practice() {
+        let tree = OpeningTree::from_lines(parse_openings_tsv(SAMPLE_TSV));
+        let line = &tree.lines[0];
+        let mut session = TrainerSession {
+            player_color: Color::White,
+            mode: TrainerMode::Practice,
+            ..Default::default()
+        };
+        session.start_line(line);
+        assert!(session.visible_hint_move(line).is_none());
+
+        session.check_player_move(line, Square::D2, Square::D4, None);
+        assert_eq!(session.misses_on_current_move, 1);
+        assert!(session.visible_hint_move(line).is_none());
+
+        session.check_player_move(line, Square::C2, Square::C4, None);
+        assert_eq!(session.misses_on_current_move, 2);
+        assert!(session.visible_hint_move(line).is_some());
+        assert!(session.used_hint);
+    }
+
+    #[test]
+    fn started_families_sort_most_recent_first_and_load_legacy_json() {
+        let tree = OpeningTree::from_lines(parse_openings_tsv(SAMPLE_TSV));
+        let legacy = r#"{"entries":{"e2e4 e7e5 g1f3 b8c6 f1c4|w":{"clean_streak":2,"completed":true,"total_runs":2,"mistakes_total":0}}}"#;
+        let mut store = ProgressStore::from_json(legacy).unwrap();
+        let started = store.started_families(&tree);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].family, "Italian Game");
+        assert_eq!(started[0].completed, 1);
+
+        store.touch_family("Ruy Lopez", Color::White);
+        let started = store.started_families(&tree);
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0].family, "Ruy Lopez");
     }
 }
