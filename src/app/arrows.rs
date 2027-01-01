@@ -124,12 +124,31 @@ fn paint_arrow(
     to: Square,
     color: gpui::Rgba,
 ) {
+    paint_arrow_oriented(window, bounds, from, to, color, false);
+}
+
+pub(super) fn paint_arrow_oriented(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    from: Square,
+    to: Square,
+    color: gpui::Rgba,
+    flipped: bool,
+) {
     let square_size = bounds.size.width.as_f32().min(bounds.size.height.as_f32()) / 8.0;
     let origin_x = bounds.origin.x.as_f32();
     let origin_y = bounds.origin.y.as_f32();
     let center = |sq: Square| {
-        let col = sq.get_file().to_index() as f32;
-        let row = (7 - sq.get_rank().to_index()) as f32;
+        let col = if flipped {
+            (7 - sq.get_file().to_index()) as f32
+        } else {
+            sq.get_file().to_index() as f32
+        };
+        let row = if flipped {
+            sq.get_rank().to_index() as f32
+        } else {
+            (7 - sq.get_rank().to_index()) as f32
+        };
         (
             origin_x + (col + 0.5) * square_size,
             origin_y + (row + 0.5) * square_size,

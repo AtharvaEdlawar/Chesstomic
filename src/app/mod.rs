@@ -2,6 +2,7 @@ mod analysis;
 mod arrows;
 mod board;
 mod dashboard;
+mod openings;
 mod panels;
 mod pgn;
 mod theme;
@@ -31,11 +32,13 @@ const MIN_BOARD_SIZE: f32 = 220.0;
 pub(super) enum AppPage {
     Dashboard,
     Analysis,
+    Openings,
 }
 
 struct ReviewApp {
     active_page: AppPage,
     dashboard: dashboard::DashboardState,
+    openings: openings::OpeningTrainerState,
     game: Game,
     focus_handle: FocusHandle,
     current_ply: usize,
@@ -136,6 +139,7 @@ impl Render for ReviewApp {
 
         let main_content = match self.active_page {
             AppPage::Dashboard => self.dashboard_view(cx).into_any_element(),
+            AppPage::Openings => self.openings_view(board_size, cx).into_any_element(),
             AppPage::Analysis => div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -172,6 +176,12 @@ impl Render for ReviewApp {
                 .into_any_element(),
         };
 
+        let drag_piece_size = if self.active_page == AppPage::Openings {
+            board_size.clamp(280.0, 560.0) / 8.0 * 0.93
+        } else {
+            piece_size
+        };
+
         div()
             .size_full()
             .relative()
@@ -182,6 +192,11 @@ impl Render for ReviewApp {
                     return;
                 }
                 if app.active_page == AppPage::Dashboard && app.handle_dashboard_key(event, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if app.active_page == AppPage::Openings && app.handle_openings_key(event, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
@@ -215,7 +230,7 @@ impl Render for ReviewApp {
             )
             .child(self.sidebar(sidebar_width, cx))
             .child(main_content)
-            .child(self.drag_overlay(piece_size))
+            .child(self.drag_overlay(drag_piece_size))
     }
 }
 
@@ -680,6 +695,7 @@ pub fn run() {
                     let app = cx.new(move |cx| ReviewApp {
                         active_page: AppPage::Dashboard,
                         dashboard: dashboard::DashboardState::default(),
+                        openings: openings::OpeningTrainerState::default(),
                         game: Game::start_position(),
                         focus_handle: cx.focus_handle(),
                         current_ply: 0,

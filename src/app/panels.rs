@@ -601,6 +601,7 @@ impl ReviewApp {
     pub(super) fn sidebar(&self, sidebar_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let on_dashboard = self.active_page == super::AppPage::Dashboard;
         let on_analysis = self.active_page == super::AppPage::Analysis;
+        let on_openings = self.active_page == super::AppPage::Openings;
         let engine_ready = self.engine_path.is_some();
 
         let top = div()
@@ -637,6 +638,9 @@ impl ReviewApp {
                         cx,
                         |app, cx| {
                             app.active_page = super::AppPage::Dashboard;
+                            app.drag_source = None;
+                            app.drag_start_position = None;
+                            app.drag_position = None;
                             app.refresh_dashboard_cached_analyses();
                             cx.notify();
                         },
@@ -648,10 +652,28 @@ impl ReviewApp {
                         cx,
                         |app, cx| {
                             app.active_page = super::AppPage::Analysis;
+                            app.drag_source = None;
+                            app.drag_start_position = None;
+                            app.drag_position = None;
                             app.dashboard.input_focused = false;
+                            app.openings.search_focused = false;
                             if app.live_analysis_enabled {
                                 app.start_live_analysis(cx);
                             }
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.sidebar_button(
+                        "Opening Trainer",
+                        "nav-openings",
+                        on_openings,
+                        cx,
+                        |app, cx| {
+                            app.active_page = super::AppPage::Openings;
+                            app.drag_source = None;
+                            app.drag_start_position = None;
+                            app.drag_position = None;
+                            app.dashboard.input_focused = false;
                             cx.notify();
                         },
                     )),

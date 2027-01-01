@@ -152,7 +152,14 @@ impl ReviewApp {
         let Some(source) = self.drag_source else {
             return div().into_any_element();
         };
-        let board = self.current_board();
+        let board = if self.active_page == super::AppPage::Openings {
+            let Some(line) = self.openings.current_line() else {
+                return div().into_any_element();
+            };
+            self.openings.session.current_board(line)
+        } else {
+            self.current_board()
+        };
         let (Some(piece), Some(side)) = (board.piece_on(source), board.color_on(source)) else {
             return div().into_any_element();
         };
