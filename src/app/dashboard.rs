@@ -1240,6 +1240,7 @@ impl ReviewApp {
     fn dashboard_stat_tiles(&self) -> impl IntoElement {
         let games = self.dashboard.merged_games();
         let total = games.len();
+        let is_own = self.dashboard.is_viewing_own_games();
         let viewer = self
             .dashboard
             .viewed_username
@@ -1254,15 +1255,31 @@ impl ReviewApp {
         let mut acc_sum = 0.0f64;
         let mut acc_n = 0usize;
         let mut blunder_sum = 0usize;
+        let mut blunder_n = 0usize;
+        let mut decided_matches_analyzed = true;
 
         for g in &games {
-            match g.result_for_player(viewer) {
-                "Win" => wins += 1,
-                "Loss" => losses += 1,
-                "Draw" => draws += 1,
-                _ => {}
-            }
-            if let Some(st) = self.dashboard.analyses.get(&g.id).filter(|s| s.completed) {
+            let is_decided = match g.result_for_player(viewer) {
+                "Win" => {
+                    wins += 1;
+                    true
+                }
+                "Loss" => {
+                    losses += 1;
+                    true
+                }
+                "Draw" => {
+                    draws += 1;
+                    true
+                }
+                _ => false,
+            };
+            let is_analyzed = if let Some(st) = self
+                .dashboard
+                .analyses
+                .get(&g.id)
+                .filter(|s| s.completed)
+            {
                 analyzed_count += 1;
                 let side = g.color_for_player(viewer);
                 if let (Some(acc), Some(c)) = (st.accuracy, side) {
@@ -1275,7 +1292,14 @@ impl ReviewApp {
                     } else {
                         st.black_counts.blunders
                     };
+                    blunder_n += 1;
                 }
+                true
+            } else {
+                false
+            };
+            if is_decided != is_analyzed {
+                decided_matches_analyzed = false;
             }
         }
 
@@ -1284,10 +1308,12 @@ impl ReviewApp {
         } else {
             "—".into()
         };
-        let avg_acc_sub = if acc_n > 0 {
-            format!("est. · n = {acc_n} games")
-        } else {
+        let avg_acc_sub = if acc_n == 0 {
             "Analyze games to measure".into()
+        } else if acc_n != analyzed_count {
+            format!("Our estimate · from {acc_n} analyzed {}", games_word(acc_n))
+        } else {
+            "Our estimate".into()
         };
 
         let decided = wins + losses + draws;
@@ -1296,21 +1322,31 @@ impl ReviewApp {
         } else {
             "—".into()
         };
-        let win_rate_sub = if decided > 0 {
-            format!("{wins}W · {losses}L · {draws}D (n = {decided})")
-        } else {
+        let win_rate_sub = if decided == 0 {
             "No completed games yet".into()
+        } else if !decided_matches_analyzed || analyzed_count == 0 {
+            format!(
+                "{wins}W · {losses}L · {draws}D · from {decided} completed {}",
+                games_word(decided)
+            )
+        } else {
+            format!("{wins}W · {losses}L · {draws}D")
         };
 
-        let blunder_val = if analyzed_count > 0 {
-            format!("{:.1}", blunder_sum as f32 / analyzed_count as f32)
+        let blunder_val = if blunder_n > 0 {
+            format!("{:.1}", blunder_sum as f32 / blunder_n as f32)
         } else {
             "—".into()
         };
-        let blunder_sub = if analyzed_count > 0 {
-            format!("{blunder_sum} total (n = {analyzed_count})")
-        } else {
+        let blunder_sub = if blunder_n == 0 {
             "Analyze games to measure".into()
+        } else if blunder_n != analyzed_count {
+            format!(
+                "{blunder_sum} total · from {blunder_n} analyzed {}",
+                games_word(blunder_n)
+            )
+        } else {
+            format!("{blunder_sum} total")
         };
 
         let unanalyzed = games
@@ -1336,6 +1372,8 @@ impl ReviewApp {
         } else {
             "All supported games done".into()
         };
+
+        let sample_caption = stat_sample_caption(analyzed_count, total, is_own, viewer);
 
         let tile = |label: &'static str, value: String, sub: String| {
             div()
@@ -1373,16 +1411,32 @@ impl ReviewApp {
                 )
         };
 
-        div()
+        let mut wrapper = div()
             .flex_shrink_0()
             .w_full()
             .flex()
-            .flex_wrap()
-            .gap_3()
-            .child(tile("Avg Accuracy", avg_acc_val, avg_acc_sub))
-            .child(tile("Win Rate", win_rate_val, win_rate_sub))
-            .child(tile("Blunders / Game", blunder_val, blunder_sub))
-            .child(tile("Analyzed", analyzed_val, analyzed_sub))
+            .flex_col()
+            .gap(px(6.0));
+        if let Some(caption) = sample_caption {
+            wrapper = wrapper.child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(caption),
+            );
+        }
+        wrapper.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(tile("Avg Accuracy", avg_acc_val, avg_acc_sub))
+                .child(tile("Win Rate", win_rate_val, win_rate_sub))
+                .child(tile("Blunders / Game", blunder_val, blunder_sub))
+                .child(tile("Analyzed", analyzed_val, analyzed_sub)),
+        )
     }
 
     fn dashboard_player_input_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2914,6 +2968,52 @@ fn count_errors(
     (white, black)
 }
 
+fn games_word(count: usize) -> &'static str {
+    if count == 1 {
+        "game"
+    } else {
+        "games"
+    }
+}
+
+fn stat_sample_caption(
+    analyzed_count: usize,
+    total_games: usize,
+    is_own: bool,
+    viewer: &str,
+) -> Option<String> {
+    if analyzed_count > 0 {
+        let count_phrase = if analyzed_count == 1 {
+            "1 analyzed game".to_string()
+        } else {
+            format!("last {analyzed_count} analyzed games")
+        };
+        if is_own {
+            Some(format!("Based on your {count_phrase}"))
+        } else {
+            let owner = if viewer.trim().is_empty() {
+                "this player"
+            } else {
+                viewer.trim()
+            };
+            Some(format!("Based on {owner}'s {count_phrase}"))
+        }
+    } else if total_games > 0 {
+        if is_own {
+            Some("No analyzed games yet".to_string())
+        } else {
+            let owner = if viewer.trim().is_empty() {
+                "this player"
+            } else {
+                viewer.trim()
+            };
+            Some(format!("No analyzed games for {owner} yet"))
+        }
+    } else {
+        None
+    }
+}
+
 fn collect_error_marks(
     game: &Game,
     results: &[Option<engine::Analysis>],
@@ -2996,5 +3096,34 @@ mod tests {
         assert_eq!(st.filtered_games()[0].id, "g1");
         st.analyzed_filter = AnalyzedFilter::Analyzed;
         assert_eq!(st.filtered_games().len(), 0);
+    }
+
+    #[test]
+    fn stat_sample_caption_uses_plain_language_and_singular_plural() {
+        assert_eq!(stat_sample_caption(0, 0, true, "me"), None);
+        assert_eq!(
+            stat_sample_caption(0, 5, true, "me").as_deref(),
+            Some("No analyzed games yet")
+        );
+        assert_eq!(
+            stat_sample_caption(0, 5, false, "hikaru").as_deref(),
+            Some("No analyzed games for hikaru yet")
+        );
+        assert_eq!(
+            stat_sample_caption(1, 5, true, "me").as_deref(),
+            Some("Based on your 1 analyzed game")
+        );
+        assert_eq!(
+            stat_sample_caption(10, 10, true, "me").as_deref(),
+            Some("Based on your last 10 analyzed games")
+        );
+        assert_eq!(
+            stat_sample_caption(1, 3, false, "hikaru").as_deref(),
+            Some("Based on hikaru's 1 analyzed game")
+        );
+        assert_eq!(
+            stat_sample_caption(8, 10, false, "hikaru").as_deref(),
+            Some("Based on hikaru's last 8 analyzed games")
+        );
     }
 }
