@@ -18,6 +18,12 @@ pub struct PlayerProfile {
     pub rapid: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardSettings {
+    #[serde(default)]
+    pub home_username: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentGame {
     pub id: String,
@@ -31,6 +37,8 @@ pub struct RecentGame {
     pub time_class: String,
     pub time_control_display: String,
     pub date_display: String,
+    #[serde(default)]
+    pub end_time: Option<i64>,
     pub rules: String,
     pub pgn: Option<String>,
     pub url: Option<String>,
@@ -48,6 +56,49 @@ impl RecentGame {
             Some("No PGN available".into())
         } else {
             None
+        }
+    }
+
+    pub fn belongs_to_player(&self, username: &str) -> bool {
+        !username.trim().is_empty()
+            && (self.white_username.eq_ignore_ascii_case(username)
+                || self.black_username.eq_ignore_ascii_case(username))
+    }
+
+    pub fn color_for_player(&self, username: &str) -> Option<chess::Color> {
+        if self.white_username.eq_ignore_ascii_case(username) {
+            Some(chess::Color::White)
+        } else if self.black_username.eq_ignore_ascii_case(username) {
+            Some(chess::Color::Black)
+        } else {
+            None
+        }
+    }
+
+    /// Result from the perspective of `username`: "Win", "Loss", "Draw", or "*".
+    pub fn result_for_player(&self, username: &str) -> &'static str {
+        let Some(side) = self.color_for_player(username) else {
+            return "*";
+        };
+        if self.result_label == "½-½" {
+            return "Draw";
+        }
+        match self.white_won {
+            Some(true) => {
+                if side == chess::Color::White {
+                    "Win"
+                } else {
+                    "Loss"
+                }
+            }
+            Some(false) => {
+                if side == chess::Color::Black {
+                    "Win"
+                } else {
+                    "Loss"
+                }
+            }
+            None => "*",
         }
     }
 }
@@ -314,6 +365,7 @@ fn convert_game(raw: ApiGame, fallback_idx: usize) -> RecentGame {
         time_class,
         time_control_display,
         date_display,
+        end_time: raw.end_time,
         rules: raw.rules.unwrap_or_else(|| "chess".into()),
         pgn: raw.pgn,
         url: raw.url,
@@ -458,6 +510,42 @@ pub fn detect_image_format(bytes: &[u8]) -> gpui::ImageFormat {
     }
 }
 
+fn settings_path() -> Option<PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    Some(root.join("ChessTomic").join("dashboard_settings.json"))
+}
+
+pub fn load_dashboard_settings() -> DashboardSettings {
+    let Some(path) = settings_path() else {
+        return DashboardSettings::default();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return DashboardSettings::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn save_dashboard_settings(settings: &DashboardSettings) {
+    let Some(path) = settings_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_vec_pretty(settings) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
 fn saved_games_path() -> Option<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -495,13 +583,26 @@ pub fn save_games(games: &[RecentGame]) {
 }
 
 /// Inserts incoming games that aren't already in `existing` (deduplicated by `id`),
-/// placing newest incoming games first. Returns the number of newly added games.
-pub fn merge_saved_games(existing: &mut Vec<RecentGame>, incoming: &[RecentGame]) -> usize {
+/// placing newest incoming games first. Also backfills `end_time` (and missing `pgn`/`url`)
+/// for matching older saved games. Returns `(newly_added_count, updated_existing)`.
+pub fn merge_saved_games(existing: &mut Vec<RecentGame>, incoming: &[RecentGame]) -> (usize, bool) {
     let mut added = Vec::new();
+    let mut updated = false;
     for game in incoming {
-        if !existing.iter().any(|g| g.id == game.id)
-            && !added.iter().any(|g: &RecentGame| g.id == game.id)
-        {
+        if let Some(old) = existing.iter_mut().find(|g| g.id == game.id) {
+            if old.end_time.is_none() && game.end_time.is_some() {
+                old.end_time = game.end_time;
+                updated = true;
+            }
+            if old.pgn.is_none() && game.pgn.is_some() {
+                old.pgn = game.pgn.clone();
+                updated = true;
+            }
+            if old.url.is_none() && game.url.is_some() {
+                old.url = game.url.clone();
+                updated = true;
+            }
+        } else if !added.iter().any(|g: &RecentGame| g.id == game.id) {
             added.push(game.clone());
         }
     }
@@ -510,7 +611,7 @@ pub fn merge_saved_games(existing: &mut Vec<RecentGame>, incoming: &[RecentGame]
         added.append(existing);
         *existing = added;
     }
-    count
+    (count, updated)
 }
 
 #[cfg(test)]
@@ -521,27 +622,61 @@ mod tests {
     };
 
     #[test]
-    fn merge_saved_games_deduplicates_and_prepends_new_entries() {
-        let mk = |id: &str| RecentGame {
+    fn merge_saved_games_deduplicates_prepends_and_backfills_end_time() {
+        let mk = |id: &str, end_time: Option<i64>| RecentGame {
             id: id.into(),
-            white_username: "a".into(),
+            white_username: "Alice".into(),
             white_rating: Some(1500),
-            black_username: "b".into(),
+            black_username: "Bob".into(),
             black_rating: Some(1400),
             result_label: "1-0".into(),
             white_won: Some(true),
             time_class: "Blitz".into(),
             time_control_display: "Blitz 3+0".into(),
             date_display: "Dec 31, 2026".into(),
+            end_time,
             rules: "chess".into(),
             pgn: Some("1. e4 e5".into()),
             url: Some(id.into()),
         };
-        let mut saved = vec![mk("g1"), mk("g2")];
-        let added = merge_saved_games(&mut saved, &[mk("g3"), mk("g1"), mk("g3")]);
+        let mut saved = vec![mk("g1", None), mk("g2", Some(100))];
+        let (added, updated) = merge_saved_games(
+            &mut saved,
+            &[mk("g3", Some(300)), mk("g1", Some(200)), mk("g3", Some(300))],
+        );
         assert_eq!(added, 1);
+        assert!(updated);
         let ids: Vec<&str> = saved.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(ids, vec!["g3", "g1", "g2"]);
+        assert_eq!(saved[1].end_time, Some(200));
+    }
+
+    #[test]
+    fn legacy_saved_game_json_without_end_time_deserializes_and_computes_perspective() {
+        let raw = r#"{
+            "id": "g-legacy",
+            "white_username": "Alice",
+            "white_rating": 1500,
+            "black_username": "Bob",
+            "black_rating": 1400,
+            "result_label": "0-1",
+            "white_won": false,
+            "time_class": "Rapid",
+            "time_control_display": "Rapid 10+0",
+            "date_display": "Dec 20, 2026",
+            "rules": "chess",
+            "pgn": "1. e4 e5",
+            "url": null
+        }"#;
+        let g: RecentGame = serde_json::from_str(raw).unwrap();
+        assert_eq!(g.end_time, None);
+        assert!(g.belongs_to_player("alice"));
+        assert!(g.belongs_to_player("BOB"));
+        assert!(!g.belongs_to_player("charlie"));
+        assert_eq!(g.result_for_player("alice"), "Loss");
+        assert_eq!(g.result_for_player("bob"), "Win");
+        assert_eq!(g.color_for_player("alice"), Some(chess::Color::White));
+        assert_eq!(g.color_for_player("bob"), Some(chess::Color::Black));
     }
 
     #[test]

@@ -250,6 +250,11 @@ impl OpeningTrainerState {
         self.timer_epoch
     }
 
+    pub(super) fn cancel_engine_jobs(&mut self) {
+        self.cancel_lesson_eval();
+        self.cancel_why();
+    }
+
     fn cancel_lesson_eval(&mut self) {
         if let Some(flag) = self.lesson_eval_cancel.take() {
             flag.store(true, Ordering::SeqCst);

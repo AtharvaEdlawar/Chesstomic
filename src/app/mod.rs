@@ -742,8 +742,9 @@ pub fn run() {
                     });
                     let focus_handle = app.read(cx).focus_handle.clone();
                     focus_handle.focus(window, cx);
-                    app.update(cx, |state, _| {
+                    app.update(cx, |state, cx| {
                         state.refresh_dashboard_cached_analyses();
+                        state.auto_fetch_home_profile(cx);
                     });
                     app
                 },

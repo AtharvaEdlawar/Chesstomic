@@ -1,29 +1,69 @@
 use super::{
-    AppPage, ReviewApp, analysis, board::piece_token, move_label_icon, move_label_square_color,
-    theme,
+    AppPage, ReviewApp, analysis, board::piece_token, move_label_icon, theme,
 };
 use crate::{
     accuracy::GameAccuracy,
-    chess_com::{self, DashboardPayload, PlayerProfile, RecentGame},
+    chess_com::{self, DashboardPayload, DashboardSettings, PlayerProfile, RecentGame},
     engine,
     game::Game,
     move_labels::{self, MoveLabel},
 };
 use chess::{Color, Piece};
 use gpui::{
-    Context, Image, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathBuilder,
-    SharedString, StatefulInteractiveElement, Styled, canvas, div, img, point, px, relative, rgb,
-    rgba,
+    Context, Image, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, canvas, div, img, px, relative, rgb,
 };
 use std::{
-    collections::HashMap,
-    sync::{Arc, atomic::Ordering},
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GraphMode {
     Evaluation,
     WinProbability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimeFilter {
+    All,
+    Bullet,
+    Blitz,
+    Rapid,
+    Daily,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColorFilter {
+    All,
+    White,
+    Black,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResultFilter {
+    All,
+    Win,
+    Loss,
+    Draw,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnalyzedFilter {
+    All,
+    Analyzed,
+    Unanalyzed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputMode {
+    /// Initial setup when no home username is saved yet, or explicit "Change my username".
+    SetHome,
+    /// Temporary lookup of another player (never overwrites `home_username` or `saved_games.json`).
+    SwitchPlayer,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,7 +83,6 @@ pub(super) struct DashboardGameAnalysis {
     pub accuracy: Option<GameAccuracy>,
     pub white_counts: PlayerErrorCounts,
     pub black_counts: PlayerErrorCounts,
-    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl DashboardGameAnalysis {
@@ -62,58 +101,238 @@ impl DashboardGameAnalysis {
             accuracy,
             white_counts,
             black_counts,
-            cancel: None,
         }
     }
 }
 
 pub(super) struct DashboardState {
+    pub settings: DashboardSettings,
     pub username_input: String,
     pub input_focused: bool,
+    input_open: bool,
+    input_mode: InputMode,
     pub loading: bool,
     pub fetch_run_id: u64,
     pub error: Option<String>,
     pub profile: Option<PlayerProfile>,
     pub avatar: Option<Arc<Image>>,
-    pub games: Vec<RecentGame>,
+    /// Username whose games are currently displayed (lowercased slug for matching).
+    pub viewed_username: Option<String>,
+    /// Games fetched in memory for the currently viewed player (never saved when viewing another player).
+    pub fetched_games: Vec<RecentGame>,
+    /// Locally persisted games (always kept on disk, filtered to `home_username` when viewing own games).
     pub saved_games: Vec<RecentGame>,
     pub selected_game_id: Option<String>,
     pub graph_mode: GraphMode,
     pub hovered_graph_ply: Option<usize>,
     pub analyses: HashMap<String, DashboardGameAnalysis>,
     pub status_notice: Option<String>,
+
+    // Filters on the merged game list
+    pub time_filter: TimeFilter,
+    pub color_filter: ColorFilter,
+    pub result_filter: ResultFilter,
+    pub analyzed_filter: AnalyzedFilter,
+
+    // Single sequential Stockfish engine queue (shared by single-game Analyze and Analyze all)
+    pub engine_queue: VecDeque<String>,
+    pub active_engine_game_id: Option<String>,
+    pub batch_total: usize,
+    pub batch_done: usize,
+    pub batch_failed: usize,
+    pub batch_cancel: Option<Arc<AtomicBool>>,
+    pub engine_run_id: u64,
 }
 
 impl Default for DashboardState {
     fn default() -> Self {
+        let settings = chess_com::load_dashboard_settings();
         let saved_games = chess_com::load_saved_games();
-        let selected_game_id = saved_games.first().map(|g| g.id.clone());
+        let home_lower = settings
+            .home_username
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase());
+        let input_open = home_lower.is_none();
+        let selected_game_id = match &home_lower {
+            Some(user) => saved_games
+                .iter()
+                .find(|g| g.belongs_to_player(user))
+                .map(|g| g.id.clone()),
+            None => None,
+        };
         Self {
             username_input: String::new(),
             input_focused: false,
+            input_open,
+            input_mode: InputMode::SetHome,
             loading: false,
             fetch_run_id: 0,
             error: None,
             profile: None,
             avatar: None,
-            games: Vec::new(),
+            viewed_username: home_lower,
+            fetched_games: Vec::new(),
             saved_games,
             selected_game_id,
             graph_mode: GraphMode::Evaluation,
             hovered_graph_ply: None,
             analyses: HashMap::new(),
             status_notice: None,
+            time_filter: TimeFilter::All,
+            color_filter: ColorFilter::All,
+            result_filter: ResultFilter::All,
+            analyzed_filter: AnalyzedFilter::All,
+            engine_queue: VecDeque::new(),
+            active_engine_game_id: None,
+            batch_total: 0,
+            batch_done: 0,
+            batch_failed: 0,
+            batch_cancel: None,
+            engine_run_id: 0,
+            settings,
         }
     }
 }
 
+impl DashboardState {
+    pub(super) fn is_engine_busy(&self) -> bool {
+        self.active_engine_game_id.is_some()
+    }
+
+    pub(super) fn is_viewing_own_games(&self) -> bool {
+        match (&self.settings.home_username, &self.viewed_username) {
+            (Some(home), Some(viewed)) => home.eq_ignore_ascii_case(viewed),
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the deduplicated, newest-first list of games for the currently viewed player.
+    /// - When viewing your own games: merges `fetched_games` + `saved_games` matching `home_username`
+    ///   (hiding other players' games from `saved_games.json` without deleting them).
+    /// - When viewing another player: returns `fetched_games` only (in memory, never persisted).
+    pub(super) fn merged_games(&self) -> Vec<&RecentGame> {
+        let mut seen = HashSet::<&str>::new();
+        let mut out: Vec<&RecentGame> = Vec::new();
+        let target_user = self
+            .viewed_username
+            .as_deref()
+            .or(self.settings.home_username.as_deref());
+
+        if self.is_viewing_own_games() {
+            for g in self.fetched_games.iter().chain(self.saved_games.iter()) {
+                if let Some(user) = target_user {
+                    if !g.belongs_to_player(user) {
+                        continue;
+                    }
+                }
+                if seen.insert(g.id.as_str()) {
+                    out.push(g);
+                }
+            }
+        } else {
+            for g in &self.fetched_games {
+                if seen.insert(g.id.as_str()) {
+                    out.push(g);
+                }
+            }
+        }
+
+        out.sort_by(|a, b| match (a.end_time, b.end_time) {
+            (Some(ta), Some(tb)) => tb.cmp(&ta),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        out
+    }
+
+    fn filtered_games(&self) -> Vec<&RecentGame> {
+        let viewer = self
+            .viewed_username
+            .as_deref()
+            .or(self.settings.home_username.as_deref())
+            .unwrap_or("");
+        self.merged_games()
+            .into_iter()
+            .filter(|g| {
+                let tc_ok = match self.time_filter {
+                    TimeFilter::All => true,
+                    TimeFilter::Bullet => g.time_class.eq_ignore_ascii_case("bullet"),
+                    TimeFilter::Blitz => g.time_class.eq_ignore_ascii_case("blitz"),
+                    TimeFilter::Rapid => g.time_class.eq_ignore_ascii_case("rapid"),
+                    TimeFilter::Daily => g.time_class.eq_ignore_ascii_case("daily"),
+                };
+                if !tc_ok {
+                    return false;
+                }
+                let color_ok = match self.color_filter {
+                    ColorFilter::All => true,
+                    ColorFilter::White => g.color_for_player(viewer) == Some(Color::White),
+                    ColorFilter::Black => g.color_for_player(viewer) == Some(Color::Black),
+                };
+                if !color_ok {
+                    return false;
+                }
+                let res = g.result_for_player(viewer);
+                let result_ok = match self.result_filter {
+                    ResultFilter::All => true,
+                    ResultFilter::Win => res == "Win",
+                    ResultFilter::Loss => res == "Loss",
+                    ResultFilter::Draw => res == "Draw",
+                };
+                if !result_ok {
+                    return false;
+                }
+                let analyzed = self
+                    .analyses
+                    .get(&g.id)
+                    .is_some_and(|st| st.completed);
+                match self.analyzed_filter {
+                    AnalyzedFilter::All => true,
+                    AnalyzedFilter::Analyzed => analyzed,
+                    AnalyzedFilter::Unanalyzed => !analyzed,
+                }
+            })
+            .collect()
+    }
+}
+
+enum DashboardEngineUpdate {
+    Progress {
+        run_id: u64,
+        game_id: String,
+        position_index: usize,
+        done: usize,
+        total: usize,
+        analysis: engine::Analysis,
+    },
+    Finished {
+        run_id: u64,
+        game_id: String,
+        cache_key: String,
+        parsed: Game,
+        result: Result<Option<Vec<engine::Analysis>>, String>,
+    },
+}
+
 impl ReviewApp {
+    pub(super) fn is_dashboard_engine_busy(&self) -> bool {
+        self.dashboard.is_engine_busy()
+    }
+
+    pub(super) fn auto_fetch_home_profile(&mut self, cx: &mut Context<Self>) {
+        if let Some(home) = self.dashboard.settings.home_username.clone() {
+            self.fetch_player(&home, true, cx);
+        }
+    }
+
     pub(super) fn handle_dashboard_key(
         &mut self,
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.dashboard.input_focused {
+        if !self.dashboard.input_focused || !self.dashboard.input_open {
             return false;
         }
         let key = event.keystroke.key.as_str();
@@ -140,7 +359,7 @@ impl ReviewApp {
         }
         match key {
             "enter" => {
-                self.fetch_chess_com_profile(cx);
+                self.submit_dashboard_username(cx);
                 true
             }
             "backspace" => {
@@ -150,6 +369,9 @@ impl ReviewApp {
             }
             "escape" => {
                 self.dashboard.input_focused = false;
+                if self.dashboard.settings.home_username.is_some() {
+                    self.dashboard.input_open = false;
+                }
                 cx.notify();
                 true
             }
@@ -173,8 +395,8 @@ impl ReviewApp {
                     {
                         self.dashboard.username_input.push(ch);
                         cx.notify();
-                        return true;
                     }
+                    return true;
                 }
                 false
             }
@@ -183,7 +405,7 @@ impl ReviewApp {
 
     fn find_dashboard_game(&self, game_id: &str) -> Option<&RecentGame> {
         self.dashboard
-            .games
+            .fetched_games
             .iter()
             .find(|g| g.id == game_id)
             .or_else(|| self.dashboard.saved_games.iter().find(|g| g.id == game_id))
@@ -192,7 +414,7 @@ impl ReviewApp {
     pub(super) fn refresh_dashboard_cached_analyses(&mut self) {
         let all_games: Vec<RecentGame> = self
             .dashboard
-            .games
+            .fetched_games
             .iter()
             .chain(self.dashboard.saved_games.iter())
             .cloned()
@@ -214,9 +436,7 @@ impl ReviewApp {
             };
             if let Ok(parsed) = Game::parse_pgn(pgn) {
                 let key = analysis::game_cache_key(&parsed);
-                if let Some(cached) =
-                    analysis::load_cached_analysis(&key, parsed.positions.len())
-                {
+                if let Some(cached) = analysis::load_cached_analysis(&key, parsed.positions.len()) {
                     self.dashboard.analyses.insert(
                         g.id.clone(),
                         DashboardGameAnalysis::from_completed(&parsed, cached),
@@ -227,16 +447,23 @@ impl ReviewApp {
     }
 
     pub(super) fn remove_saved_game(&mut self, game_id: &str, cx: &mut Context<Self>) {
-        let before = self.dashboard.saved_games.len();
-        self.dashboard.saved_games.retain(|g| g.id != game_id);
-        if self.dashboard.saved_games.len() != before {
+        let removed_saved = {
+            let before = self.dashboard.saved_games.len();
+            self.dashboard.saved_games.retain(|g| g.id != game_id);
+            self.dashboard.saved_games.len() != before
+        };
+        let before_fetched = self.dashboard.fetched_games.len();
+        self.dashboard.fetched_games.retain(|g| g.id != game_id);
+        let removed_fetched = self.dashboard.fetched_games.len() != before_fetched;
+        if removed_saved {
             chess_com::save_games(&self.dashboard.saved_games);
+        }
+        if removed_saved || removed_fetched {
             if self.dashboard.selected_game_id.as_deref() == Some(game_id) {
                 self.dashboard.selected_game_id = self
                     .dashboard
-                    .games
+                    .merged_games()
                     .first()
-                    .or_else(|| self.dashboard.saved_games.first())
                     .map(|g| g.id.clone());
             }
             cx.notify();
@@ -244,30 +471,37 @@ impl ReviewApp {
     }
 
     pub(super) fn clear_saved_games(&mut self, cx: &mut Context<Self>) {
-        if self.dashboard.saved_games.is_empty() {
+        if self.dashboard.saved_games.is_empty() && self.dashboard.fetched_games.is_empty() {
             return;
         }
-        self.dashboard.saved_games.clear();
-        chess_com::save_games(&self.dashboard.saved_games);
-        self.dashboard.status_notice = Some("Cleared saved games.".into());
-        cx.notify();
+        if self.dashboard.is_viewing_own_games() {
+            self.dashboard.saved_games.clear();
+            self.dashboard.fetched_games.clear();
+            chess_com::save_games(&self.dashboard.saved_games);
+            self.dashboard.selected_game_id = None;
+            self.dashboard.status_notice = Some("Cleared saved games.".into());
+            cx.notify();
+        }
     }
 
-    pub(super) fn fetch_chess_com_profile(&mut self, cx: &mut Context<Self>) {
+    fn submit_dashboard_username(&mut self, cx: &mut Context<Self>) {
         let raw = self.dashboard.username_input.clone();
-        if let Err(err) = chess_com::validate_username(&raw) {
-            self.dashboard.error = Some(err.to_string());
-            self.dashboard.loading = false;
-            cx.notify();
-            return;
-        }
-        for state in self.dashboard.analyses.values_mut() {
-            if let Some(flag) = state.cancel.take() {
-                flag.store(true, Ordering::SeqCst);
+        let set_as_home = self.dashboard.input_mode == InputMode::SetHome
+            || self.dashboard.settings.home_username.is_none();
+        self.fetch_player(&raw, set_as_home, cx);
+    }
+
+    fn fetch_player(&mut self, raw: &str, set_as_home: bool, cx: &mut Context<Self>) {
+        let slug = match chess_com::validate_username(raw) {
+            Ok(s) => s,
+            Err(err) => {
+                self.dashboard.error = Some(err.to_string());
+                self.dashboard.loading = false;
+                cx.notify();
+                return;
             }
-        }
-        self.dashboard.analyses.clear();
-        self.dashboard.selected_game_id = None;
+        };
+        let raw_owned = raw.to_string();
         self.dashboard.status_notice = None;
         self.dashboard.loading = true;
         self.dashboard.error = None;
@@ -277,7 +511,7 @@ impl ReviewApp {
         let (sender, receiver) =
             async_channel::bounded::<Result<DashboardPayload, chess_com::FetchError>>(1);
         std::thread::spawn(move || {
-            let result = chess_com::fetch_player_dashboard(&raw);
+            let result = chess_com::fetch_player_dashboard(&raw_owned);
             let _ = sender.send_blocking(result);
         });
 
@@ -296,30 +530,50 @@ impl ReviewApp {
                             let format = chess_com::detect_image_format(&bytes);
                             Arc::new(Image::from_bytes(format, bytes))
                         });
-                        app.dashboard.username_input = payload.profile.username.clone();
-                        app.dashboard.profile = Some(payload.profile);
-                        app.dashboard.selected_game_id = payload
-                            .games
-                            .first()
-                            .or_else(|| app.dashboard.saved_games.first())
-                            .map(|g| g.id.clone());
-                        let newly_saved =
-                            chess_com::merge_saved_games(&mut app.dashboard.saved_games, &payload.games);
-                        if newly_saved > 0 {
-                            chess_com::save_games(&app.dashboard.saved_games);
+                        let canonical = payload.profile.username.clone();
+                        let should_save_home =
+                            set_as_home || app.dashboard.settings.home_username.is_none();
+                        if should_save_home {
+                            app.dashboard.settings.home_username = Some(canonical.clone());
+                            chess_com::save_dashboard_settings(&app.dashboard.settings);
                         }
-                        app.dashboard.games = payload.games;
-                        app.dashboard.error = None;
-                        if newly_saved > 0 {
+                        app.dashboard.viewed_username = Some(canonical.to_ascii_lowercase());
+                        app.dashboard.profile = Some(payload.profile);
+                        app.dashboard.username_input.clear();
+                        app.dashboard.input_focused = false;
+                        app.dashboard.input_open = false;
+
+                        let is_own = app.dashboard.is_viewing_own_games();
+                        if is_own {
+                            let (added, updated) = chess_com::merge_saved_games(
+                                &mut app.dashboard.saved_games,
+                                &payload.games,
+                            );
+                            if added > 0 || updated {
+                                chess_com::save_games(&app.dashboard.saved_games);
+                            }
+                            if added > 0 {
+                                app.dashboard.status_notice = Some(format!(
+                                    "Saved {added} new {} for {canonical}.",
+                                    if added == 1 { "game" } else { "games" }
+                                ));
+                            }
+                        } else {
                             app.dashboard.status_notice = Some(format!(
-                                "Saved {newly_saved} new {} to Your Games.",
-                                if newly_saved == 1 { "game" } else { "games" }
+                                "Viewing {canonical} (not saved to your games)."
                             ));
                         }
+                        app.dashboard.fetched_games = payload.games;
+                        app.dashboard.selected_game_id = app
+                            .dashboard
+                            .merged_games()
+                            .first()
+                            .map(|g| g.id.clone());
+                        app.dashboard.error = None;
                         app.refresh_dashboard_cached_analyses();
                     }
                     Err(err) => {
-                        app.dashboard.error = Some(err.to_string());
+                        app.dashboard.error = Some(format!("{err} ({slug})"));
                     }
                 }
                 cx.notify();
@@ -329,8 +583,26 @@ impl ReviewApp {
         cx.notify();
     }
 
-    /// Loads the game into the Analysis screen and immediately starts Stockfish analysis
-    /// (or shows cached results if already analyzed).
+    fn back_to_my_games(&mut self, cx: &mut Context<Self>) {
+        self.dashboard.input_open = false;
+        self.dashboard.input_focused = false;
+        if let Some(home) = self.dashboard.settings.home_username.clone() {
+            self.fetch_player(&home, true, cx);
+        }
+    }
+
+    fn open_switch_player(&mut self, mode: InputMode, cx: &mut Context<Self>) {
+        self.dashboard.input_mode = mode;
+        self.dashboard.input_open = true;
+        self.dashboard.input_focused = true;
+        self.dashboard.username_input.clear();
+        self.dashboard.error = None;
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Single-job sequential Stockfish queue (inline single Analyze & Analyze all)
+    // -----------------------------------------------------------------------
     pub(super) fn analyze_dashboard_game(&mut self, game_id: String, cx: &mut Context<Self>) {
         let Some(recent) = self.find_dashboard_game(&game_id).cloned() else {
             return;
@@ -350,25 +622,307 @@ impl ReviewApp {
                     accuracy: None,
                     white_counts: PlayerErrorCounts::default(),
                     black_counts: PlayerErrorCounts::default(),
-                    cancel: None,
                 },
             );
             cx.notify();
             return;
         }
-        let Some(pgn_text) = recent.pgn.clone() else {
+        // Serve straight from disk cache if already analyzed.
+        if let Some(pgn) = recent.pgn.as_deref() {
+            if let Ok(parsed) = Game::parse_pgn(pgn) {
+                let key = analysis::game_cache_key(&parsed);
+                if let Some(cached) = analysis::load_cached_analysis(&key, parsed.positions.len()) {
+                    self.dashboard.analyses.insert(
+                        game_id,
+                        DashboardGameAnalysis::from_completed(&parsed, cached),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if self.analysis_progress.is_some() {
+            self.dashboard.error =
+                Some("Wait for or cancel the Analysis page run before analyzing here.".into());
+            cx.notify();
+            return;
+        }
+        if self.dashboard.active_engine_game_id.as_deref() == Some(game_id.as_str())
+            || self.dashboard.engine_queue.iter().any(|id| id == &game_id)
+        {
+            return;
+        }
+        if self.dashboard.is_engine_busy() {
+            self.dashboard.engine_queue.push_back(game_id);
+            self.dashboard.batch_total += 1;
+            cx.notify();
+            return;
+        }
+        self.dashboard.engine_queue.clear();
+        self.dashboard.engine_queue.push_back(game_id);
+        self.dashboard.batch_total = 1;
+        self.dashboard.batch_done = 0;
+        self.dashboard.batch_failed = 0;
+        self.start_next_dashboard_engine_job(cx);
+    }
+
+    pub(super) fn analyze_all_dashboard_games(&mut self, cx: &mut Context<Self>) {
+        if self.analysis_progress.is_some() {
+            self.dashboard.error =
+                Some("Wait for or cancel the Analysis page run before running Analyze all.".into());
+            cx.notify();
+            return;
+        }
+        if self.dashboard.is_engine_busy() {
+            return;
+        }
+        if self.engine_path.is_none() {
+            self.dashboard.error = Some("Stockfish not found. Choose an engine in Analysis.".into());
+            cx.notify();
+            return;
+        }
+        let ids: Vec<String> = self
+            .dashboard
+            .merged_games()
+            .into_iter()
+            .filter(|g| {
+                g.is_supported()
+                    && !self
+                        .dashboard
+                        .analyses
+                        .get(&g.id)
+                        .is_some_and(|st| st.completed)
+            })
+            .map(|g| g.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.dashboard.status_notice = Some("All supported games are already analyzed.".into());
+            cx.notify();
+            return;
+        }
+        self.dashboard.error = None;
+        self.dashboard.status_notice = None;
+        self.dashboard.engine_queue = ids.into_iter().collect();
+        self.dashboard.batch_total = self.dashboard.engine_queue.len();
+        self.dashboard.batch_done = 0;
+        self.dashboard.batch_failed = 0;
+        self.start_next_dashboard_engine_job(cx);
+    }
+
+    pub(super) fn cancel_dashboard_engine_batch(&mut self, cx: &mut Context<Self>) {
+        self.dashboard.engine_queue.clear();
+        if let Some(flag) = self.dashboard.batch_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.dashboard.engine_run_id = self.dashboard.engine_run_id.wrapping_add(1);
+        if let Some(active_id) = self.dashboard.active_engine_game_id.take() {
+            if let Some(st) = self.dashboard.analyses.get_mut(&active_id) {
+                st.progress = None;
+            }
+        }
+        self.dashboard.batch_total = 0;
+        self.dashboard.batch_done = 0;
+        self.dashboard.batch_failed = 0;
+        self.dashboard.status_notice = Some("Analysis cancelled.".into());
+        cx.notify();
+    }
+
+    fn start_next_dashboard_engine_job(&mut self, cx: &mut Context<Self>) {
+        let Some(executable) = self.engine_path.clone() else {
+            self.dashboard.engine_queue.clear();
+            self.dashboard.active_engine_game_id = None;
+            self.dashboard.error = Some("Stockfish not found. Choose an engine in Analysis.".into());
+            cx.notify();
             return;
         };
+        // Stop any idle/background live analysis or opening eval so only ONE Stockfish runs.
+        self.cancel_live_analysis();
+        self.openings.cancel_engine_jobs();
 
-        self.active_page = AppPage::Analysis;
-        self.dashboard.input_focused = false;
-        self.load_pgn_text(&pgn_text, None, cx);
-        self.notice = format!("{} vs {}", recent.white_username, recent.black_username);
-        self.notice_is_error = false;
-        if !self.has_game_analysis {
-            self.analyze_game(cx);
+        while let Some(game_id) = self.dashboard.engine_queue.pop_front() {
+            let Some(recent) = self.find_dashboard_game(&game_id).cloned() else {
+                self.dashboard.batch_failed += 1;
+                continue;
+            };
+            let Some(pgn) = recent.pgn.as_deref() else {
+                self.dashboard.batch_failed += 1;
+                self.record_dashboard_game_error(game_id, "No PGN available.".into());
+                continue;
+            };
+            let parsed = match Game::parse_pgn(pgn) {
+                Ok(g) => g,
+                Err(err) => {
+                    self.dashboard.batch_failed += 1;
+                    self.record_dashboard_game_error(game_id, err);
+                    continue;
+                }
+            };
+            let cache_key = analysis::game_cache_key(&parsed);
+            if let Some(cached) = analysis::load_cached_analysis(&cache_key, parsed.positions.len()) {
+                self.dashboard.analyses.insert(
+                    game_id,
+                    DashboardGameAnalysis::from_completed(&parsed, cached),
+                );
+                self.dashboard.batch_done += 1;
+                continue;
+            }
+
+            let positions = analysis::analysis_positions(&parsed);
+            let total = positions.len();
+            let limit = match self.search_limit {
+                engine::SearchLimit::Depth(d) => engine::SearchLimit::Depth(d),
+                engine::SearchLimit::MoveTime(_) => engine::SearchLimit::Depth(12),
+            };
+            self.dashboard.engine_run_id = self.dashboard.engine_run_id.wrapping_add(1);
+            let run_id = self.dashboard.engine_run_id;
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.dashboard.batch_cancel = Some(Arc::clone(&cancel));
+            self.dashboard.active_engine_game_id = Some(game_id.clone());
+            self.dashboard.analyses.insert(
+                game_id.clone(),
+                DashboardGameAnalysis {
+                    results: vec![None; total],
+                    marks: Vec::new(),
+                    progress: Some((0, total)),
+                    completed: false,
+                    error: None,
+                    accuracy: None,
+                    white_counts: PlayerErrorCounts::default(),
+                    black_counts: PlayerErrorCounts::default(),
+                },
+            );
+
+            let (sender, receiver) = async_channel::unbounded();
+            let worker_game_id = game_id.clone();
+            std::thread::spawn(move || {
+                let result = engine::analyze_positions(
+                    &executable,
+                    &positions,
+                    limit,
+                    cancel,
+                    |position_index, done, total, analysis| {
+                        let _ = sender.send_blocking(DashboardEngineUpdate::Progress {
+                            run_id,
+                            game_id: worker_game_id.clone(),
+                            position_index,
+                            done,
+                            total,
+                            analysis: analysis.clone(),
+                        });
+                    },
+                );
+                let _ = sender.send_blocking(DashboardEngineUpdate::Finished {
+                    run_id,
+                    game_id: worker_game_id,
+                    cache_key,
+                    parsed,
+                    result,
+                });
+            });
+
+            cx.spawn(async move |this, cx| {
+                while let Ok(update) = receiver.recv().await {
+                    let is_finished = matches!(update, DashboardEngineUpdate::Finished { .. });
+                    let _ = this.update(cx, |app, cx| {
+                        match update {
+                            DashboardEngineUpdate::Progress {
+                                run_id: u_run,
+                                game_id,
+                                position_index,
+                                done,
+                                total,
+                                analysis,
+                            } => {
+                                if app.dashboard.engine_run_id != u_run {
+                                    return;
+                                }
+                                if let Some(st) = app.dashboard.analyses.get_mut(&game_id) {
+                                    st.progress = Some((done, total));
+                                    if let Some(slot) = st.results.get_mut(position_index) {
+                                        *slot = Some(analysis);
+                                    }
+                                }
+                            }
+                            DashboardEngineUpdate::Finished {
+                                run_id: u_run,
+                                game_id,
+                                cache_key,
+                                parsed,
+                                result,
+                            } => {
+                                if app.dashboard.engine_run_id != u_run {
+                                    return;
+                                }
+                                app.dashboard.batch_cancel = None;
+                                app.dashboard.active_engine_game_id = None;
+                                match result {
+                                    Ok(Some(results)) => {
+                                        analysis::save_cached_analysis(&cache_key, &results);
+                                        app.dashboard.analyses.insert(
+                                            game_id,
+                                            DashboardGameAnalysis::from_completed(&parsed, results),
+                                        );
+                                        app.dashboard.batch_done += 1;
+                                    }
+                                    Ok(None) => {
+                                        app.record_dashboard_game_error(
+                                            game_id,
+                                            "Analysis cancelled.".into(),
+                                        );
+                                        app.dashboard.batch_failed += 1;
+                                    }
+                                    Err(err) => {
+                                        app.record_dashboard_game_error(game_id, err);
+                                        app.dashboard.batch_failed += 1;
+                                    }
+                                }
+                                app.start_next_dashboard_engine_job(cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if is_finished {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
         }
+
+        // Queue finished!
+        let done = self.dashboard.batch_done;
+        let failed = self.dashboard.batch_failed;
+        if self.dashboard.batch_total > 0 {
+            self.dashboard.status_notice = Some(if failed > 0 {
+                format!("Analyzed {done} games ({failed} failed).")
+            } else {
+                format!("Analyzed {done} {}.", if done == 1 { "game" } else { "games" })
+            });
+        }
+        self.dashboard.active_engine_game_id = None;
+        self.dashboard.batch_cancel = None;
+        self.dashboard.batch_total = 0;
+        self.dashboard.batch_done = 0;
+        self.dashboard.batch_failed = 0;
         cx.notify();
+    }
+
+    fn record_dashboard_game_error(&mut self, game_id: String, msg: String) {
+        self.dashboard.analyses.insert(
+            game_id,
+            DashboardGameAnalysis {
+                results: Vec::new(),
+                marks: Vec::new(),
+                progress: None,
+                completed: false,
+                error: Some(msg),
+                accuracy: None,
+                white_counts: PlayerErrorCounts::default(),
+                black_counts: PlayerErrorCounts::default(),
+            },
+        );
     }
 
     pub(super) fn view_dashboard_game(&mut self, game_id: &str, cx: &mut Context<Self>) {
@@ -393,62 +947,462 @@ impl ReviewApp {
         cx.notify();
     }
 
+    // -----------------------------------------------------------------------
+    // View rendering
+    // -----------------------------------------------------------------------
     pub(super) fn dashboard_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Viewport-locked layout so the Game Analysis card stays visible while scrolling the game list.
         div()
             .id("dashboard-page")
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
             .h_full()
-            .overflow_y_scroll()
-            .px_7()
-            .py_5()
+            .px_6()
+            .py_4()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .on_click(cx.listener(|app, _, _, cx| {
                 if app.dashboard.input_focused {
                     app.dashboard.input_focused = false;
                     cx.notify();
                 }
             }))
-            .child(self.dashboard_header())
-            .child(self.dashboard_search_bar(cx))
+            .child(self.dashboard_profile_strip(cx))
+            .child(self.dashboard_player_input_panel(cx))
             .child(self.dashboard_feedback_banner())
-            .child(self.dashboard_profile_card())
+            .child(self.dashboard_stat_tiles())
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
                     .w_full()
                     .flex()
-                    .items_start()
-                    .gap_6()
+                    .items_stretch()
+                    .gap_4()
                     .child(self.dashboard_games_section(cx))
                     .child(self.dashboard_analysis_card(cx)),
             )
-            .child(self.dashboard_saved_games_section(cx))
     }
 
-    fn dashboard_header(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
+    /// Single compact profile strip combining title/identity, inline ratings, and player actions.
+    fn dashboard_profile_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewing_other =
+            self.dashboard.settings.home_username.is_some() && !self.dashboard.is_viewing_own_games();
+
+        let left_identity = if let Some(profile) = &self.dashboard.profile {
+            let avatar_el = if let Some(avatar) = &self.dashboard.avatar {
+                img(Arc::clone(avatar))
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded_lg()
+                    .into_any_element()
+            } else {
+                let initial = profile
+                    .username
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_ascii_uppercase()
+                    .to_string();
                 div()
-                    .text_3xl()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded_lg()
+                    .bg(rgb(theme::SAGE_SOFT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child("Dashboard"),
-            )
-            .child(
+                    .text_color(rgb(theme::ACCENT))
+                    .child(initial)
+                    .into_any_element()
+            };
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(name) = profile.name.as_deref().filter(|s| !s.trim().is_empty()) {
+                meta_parts.push(name.to_string());
+            }
+            if let Some(country) = profile.country_name.as_deref().or(profile.country_code.as_deref()) {
+                meta_parts.push(country.to_string());
+            }
+            let meta_line = if viewing_other {
+                format!("Viewing another player (not saved) · {}", meta_parts.join(" · "))
+            } else if meta_parts.is_empty() {
+                "Chess.com profile".to_string()
+            } else {
+                meta_parts.join(" · ")
+            };
+
+            let inline_rating = |label: &'static str, val: Option<u32>| {
                 div()
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("Fetch your Chess.com profile and analyze your recent games."),
-            )
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(val.map_or_else(|| "—".into(), |r| r.to_string())),
+                    )
+            };
+
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .min_w(px(0.0))
+                        .child(avatar_el)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_lg()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(profile.username.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(15.0))
+                                                .h(px(15.0))
+                                                .rounded_full()
+                                                .bg(rgb(0x2e8540))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(rgb(0xffffff))
+                                                .child("✓"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(meta_line),
+                                ),
+                        ),
+                )
+                .child(div().w(px(1.0)).h(px(28.0)).bg(rgb(theme::CARD_DIVIDER)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .child(inline_rating("Bullet", profile.bullet))
+                        .child(inline_rating("Blitz", profile.blitz))
+                        .child(inline_rating("Rapid", profile.rapid)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child("Dashboard"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child(if self.dashboard.loading {
+                            "Loading profile and recent games from Chess.com…"
+                        } else {
+                            "Connect your Chess.com username to see what to work on."
+                        }),
+                )
+                .into_any_element()
+        };
+
+        let mut actions = div().flex_shrink_0().flex().items_center().gap_2();
+        if viewing_other {
+            actions = actions.child(
+                div()
+                    .id("dash-back-home-btn")
+                    .h(px(32.0))
+                    .px_3()
+                    .rounded_lg()
+                    .bg(rgb(theme::SAGE_SOFT))
+                    .border_1()
+                    .border_color(rgb(theme::SAGE_SELECTED_BORDER))
+                    .hover(|s| s.bg(rgb(0xd4e7d2)))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::ACCENT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.back_to_my_games(cx);
+                    }))
+                    .child("← Back to my games"),
+            );
+        }
+        if self.dashboard.settings.home_username.is_some() {
+            actions = actions
+                .child(
+                    div()
+                        .id("dash-switch-player-btn")
+                        .h(px(32.0))
+                        .px_3()
+                        .rounded_lg()
+                        .bg(rgb(theme::ROW_ALT))
+                        .border_1()
+                        .border_color(rgb(theme::CARD_BORDER))
+                        .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.open_switch_player(InputMode::SwitchPlayer, cx);
+                        }))
+                        .child("Switch player"),
+                )
+                .child(
+                    div()
+                        .id("dash-change-home-btn")
+                        .h(px(32.0))
+                        .px_3()
+                        .rounded_lg()
+                        .hover(|s| s.bg(rgb(theme::ROW_ALT)))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.open_switch_player(InputMode::SetHome, cx);
+                        }))
+                        .child("Change my username"),
+                );
+        }
+
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .px_4()
+            .py(px(10.0))
+            .rounded_xl()
+            .bg(rgb(theme::CARD_BG))
+            .border_1()
+            .border_color(rgb(theme::CARD_BORDER))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(left_identity)
+            .child(actions)
     }
 
-    fn dashboard_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 4 equal-width stat tiles highlighting key takeaways and sample sizes.
+    fn dashboard_stat_tiles(&self) -> impl IntoElement {
+        let games = self.dashboard.merged_games();
+        let total = games.len();
+        let viewer = self
+            .dashboard
+            .viewed_username
+            .as_deref()
+            .or(self.dashboard.settings.home_username.as_deref())
+            .unwrap_or("");
+
+        let mut wins = 0usize;
+        let mut losses = 0usize;
+        let mut draws = 0usize;
+        let mut analyzed_count = 0usize;
+        let mut acc_sum = 0.0f64;
+        let mut acc_n = 0usize;
+        let mut blunder_sum = 0usize;
+
+        for g in &games {
+            match g.result_for_player(viewer) {
+                "Win" => wins += 1,
+                "Loss" => losses += 1,
+                "Draw" => draws += 1,
+                _ => {}
+            }
+            if let Some(st) = self.dashboard.analyses.get(&g.id).filter(|s| s.completed) {
+                analyzed_count += 1;
+                let side = g.color_for_player(viewer);
+                if let (Some(acc), Some(c)) = (st.accuracy, side) {
+                    acc_sum += if c == Color::White { acc.white } else { acc.black };
+                    acc_n += 1;
+                }
+                if let Some(c) = side {
+                    blunder_sum += if c == Color::White {
+                        st.white_counts.blunders
+                    } else {
+                        st.black_counts.blunders
+                    };
+                }
+            }
+        }
+
+        let avg_acc_val = if acc_n > 0 {
+            format!("{:.1}%", acc_sum / acc_n as f64)
+        } else {
+            "—".into()
+        };
+        let avg_acc_sub = if acc_n > 0 {
+            format!("est. · n = {acc_n} games")
+        } else {
+            "Analyze games to measure".into()
+        };
+
+        let decided = wins + losses + draws;
+        let win_rate_val = if decided > 0 {
+            format!("{}%", ((wins as f32 / decided as f32) * 100.0).round() as usize)
+        } else {
+            "—".into()
+        };
+        let win_rate_sub = if decided > 0 {
+            format!("{wins}W · {losses}L · {draws}D (n = {decided})")
+        } else {
+            "No completed games yet".into()
+        };
+
+        let blunder_val = if analyzed_count > 0 {
+            format!("{:.1}", blunder_sum as f32 / analyzed_count as f32)
+        } else {
+            "—".into()
+        };
+        let blunder_sub = if analyzed_count > 0 {
+            format!("{blunder_sum} total (n = {analyzed_count})")
+        } else {
+            "Analyze games to measure".into()
+        };
+
+        let unanalyzed = games
+            .iter()
+            .filter(|g| {
+                g.is_supported()
+                    && !self
+                        .dashboard
+                        .analyses
+                        .get(&g.id)
+                        .is_some_and(|s| s.completed)
+            })
+            .count();
+        let analyzed_val = if total > 0 {
+            format!("{analyzed_count} / {total}")
+        } else {
+            "—".into()
+        };
+        let analyzed_sub = if total == 0 {
+            "No games loaded".into()
+        } else if unanalyzed > 0 {
+            format!("{unanalyzed} unanalyzed")
+        } else {
+            "All supported games done".into()
+        };
+
+        let tile = |label: &'static str, value: String, sub: String| {
+            div()
+                .flex_1()
+                .min_w(px(150.0))
+                .px_4()
+                .py(px(10.0))
+                .rounded_xl()
+                .bg(rgb(theme::CARD_BG))
+                .border_1()
+                .border_color(rgb(theme::CARD_BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child(sub),
+                )
+        };
+
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(tile("Avg Accuracy", avg_acc_val, avg_acc_sub))
+            .child(tile("Win Rate", win_rate_val, win_rate_sub))
+            .child(tile("Blunders / Game", blunder_val, blunder_sub))
+            .child(tile("Analyzed", analyzed_val, analyzed_sub))
+    }
+
+    fn dashboard_player_input_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.dashboard.input_open {
+            return div().into_any_element();
+        }
+        let is_set_home = self.dashboard.input_mode == InputMode::SetHome
+            || self.dashboard.settings.home_username.is_none();
+        let label = if is_set_home {
+            "Your Chess.com username (saved automatically)"
+        } else {
+            "Look up another player (does not change your saved username)"
+        };
+        let btn_text = if self.dashboard.loading {
+            "Fetching…"
+        } else if is_set_home {
+            "Save & Fetch"
+        } else {
+            "Look up"
+        };
         let input_border = if self.dashboard.input_focused {
             theme::ACCENT
         } else {
@@ -460,18 +1414,13 @@ impl ReviewApp {
         } else {
             "Enter Chess.com username…".to_string()
         };
-        let text_color = if has_text {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_MUTED
-        };
         let loading = self.dashboard.loading;
 
         let mut fetch_btn = div()
             .id("fetch-chesscom-btn")
             .flex_shrink_0()
-            .px_5()
-            .py(px(9.0))
+            .px_4()
+            .py(px(8.0))
             .rounded_lg()
             .bg(rgb(if loading {
                 theme::SURFACE_MUTED
@@ -483,26 +1432,23 @@ impl ReviewApp {
             } else {
                 theme::ACCENT_TEXT
             }))
-            .text_sm()
+            .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(if loading { "Fetching…" } else { "Fetch" });
+            .child(btn_text);
         if !loading {
             fetch_btn = fetch_btn
-                .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+                .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
                 .cursor_pointer()
                 .on_click(cx.listener(|app, _, _, cx| {
                     cx.stop_propagation();
-                    app.fetch_chess_com_profile(cx);
+                    app.submit_dashboard_username(cx);
                 }));
         }
 
         let mut row = div()
             .id("chesscom-username-input")
             .w_full()
-            .max_w(px(620.0))
+            .max_w(px(640.0))
             .px_3()
             .py(px(7.0))
             .rounded_xl()
@@ -521,14 +1467,14 @@ impl ReviewApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .w(px(36.0))
-                    .h(px(36.0))
+                    .w(px(34.0))
+                    .h(px(34.0))
                     .rounded_full()
                     .bg(rgb(theme::SAGE_SOFT))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(piece_token(Piece::Pawn, Color::White, 22.0)),
+                    .child(piece_token(Piece::Pawn, Color::White, 20.0)),
             )
             .child(
                 div()
@@ -540,7 +1486,7 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Chess.com username"),
+                            .child(label),
                     )
                     .child(
                         div()
@@ -550,7 +1496,11 @@ impl ReviewApp {
                             } else {
                                 gpui::FontWeight::NORMAL
                             })
-                            .text_color(rgb(text_color))
+                            .text_color(rgb(if has_text {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_MUTED
+                            }))
                             .child(if self.dashboard.input_focused {
                                 format!(
                                     "{}|",
@@ -575,7 +1525,7 @@ impl ReviewApp {
                     .rounded_sm()
                     .text_sm()
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|style| style.bg(rgb(theme::SURFACE_MUTED)))
+                    .hover(|s| s.bg(rgb(theme::SURFACE_MUTED)))
                     .cursor_pointer()
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.dashboard.username_input.clear();
@@ -586,8 +1536,28 @@ impl ReviewApp {
                     .child("×"),
             );
         }
-
-        row.child(fetch_btn)
+        row = row.child(fetch_btn);
+        if self.dashboard.settings.home_username.is_some() {
+            row = row.child(
+                div()
+                    .id("close-username-panel-btn")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .hover(|s| s.bg(rgb(theme::SURFACE_MUTED)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.dashboard.input_open = false;
+                        app.dashboard.input_focused = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child("Cancel"),
+            );
+        }
+        row.into_any_element()
     }
 
     fn dashboard_feedback_banner(&self) -> impl IntoElement {
@@ -618,173 +1588,187 @@ impl ReviewApp {
         div().into_any_element()
     }
 
-    fn dashboard_profile_card(&self) -> impl IntoElement {
-        let Some(profile) = &self.dashboard.profile else {
-            if self.dashboard.loading {
-                return div()
-                    .p_5()
-                    .rounded_xl()
-                    .bg(rgb(theme::CARD_BG))
-                    .border_1()
-                    .border_color(rgb(theme::CARD_BORDER))
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("Loading profile and recent games from Chess.com…")
-                    .into_any_element();
-            }
-            return div().into_any_element();
-        };
+    fn dashboard_games_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_own = self.dashboard.is_viewing_own_games();
+        let viewer = self
+            .dashboard
+            .viewed_username
+            .as_deref()
+            .or(self.dashboard.settings.home_username.as_deref())
+            .unwrap_or("");
+        let merged_count = self.dashboard.merged_games().len();
+        let filtered = self.dashboard.filtered_games();
+        let unanalyzed_supported_count = self
+            .dashboard
+            .merged_games()
+            .into_iter()
+            .filter(|g| {
+                g.is_supported()
+                    && !self
+                        .dashboard
+                        .analyses
+                        .get(&g.id)
+                        .is_some_and(|s| s.completed)
+            })
+            .count();
 
-        let avatar_el = if let Some(avatar) = &self.dashboard.avatar {
-            img(Arc::clone(avatar))
-                .w(px(80.0))
-                .h(px(80.0))
-                .rounded_xl()
-                .into_any_element()
-        } else {
-            let initial = profile
-                .username
-                .chars()
-                .next()
-                .unwrap_or('?')
-                .to_ascii_uppercase()
-                .to_string();
+        // Batch action bar: Analyze all or live progress + Cancel
+        let batch_busy = self.dashboard.is_engine_busy();
+        let batch_controls = if batch_busy {
+            let active_progress = self
+                .dashboard
+                .active_engine_game_id
+                .as_ref()
+                .and_then(|id| self.dashboard.analyses.get(id))
+                .and_then(|s| s.progress)
+                .map(|(d, t)| format!(" · {d}/{t} pos"))
+                .unwrap_or_default();
             div()
-                .w(px(80.0))
-                .h(px(80.0))
-                .rounded_xl()
-                .bg(rgb(theme::SAGE_SOFT))
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_2xl()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(rgb(theme::ACCENT))
-                .child(initial)
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ACCENT))
+                        .child(format!(
+                            "Analyzing {}/{} games{active_progress}",
+                            self.dashboard.batch_done + 1,
+                            self.dashboard.batch_total.max(1)
+                        )),
+                )
+                .child(
+                    div()
+                        .id("dash-batch-cancel")
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded_md()
+                        .bg(rgb(theme::ERROR_BG))
+                        .hover(|s| s.bg(rgb(0xefd0ca)))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ERROR_TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.cancel_dashboard_engine_batch(cx);
+                        }))
+                        .child("Cancel"),
+                )
                 .into_any_element()
+        } else {
+            let mut row = div().flex().items_center().gap_2();
+            if unanalyzed_supported_count > 0 {
+                row = row.child(
+                    div()
+                        .id("dash-analyze-all")
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded_md()
+                        .bg(rgb(theme::ACCENT))
+                        .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ACCENT_TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.analyze_all_dashboard_games(cx);
+                        }))
+                        .child(format!("Analyze all ({unanalyzed_supported_count})")),
+                );
+            }
+            if is_own && !self.dashboard.saved_games.is_empty() {
+                row = row.child(
+                    div()
+                        .id("clear-saved-games-btn")
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded_md()
+                        .bg(rgb(theme::ROW_ALT))
+                        .border_1()
+                        .border_color(rgb(theme::CARD_BORDER))
+                        .hover(|s| s.bg(rgb(theme::ERROR_BG)).text_color(rgb(theme::ERROR_TEXT)))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| app.clear_saved_games(cx)))
+                        .child("Clear all"),
+                );
+            }
+            row.into_any_element()
         };
 
-        let full_name = profile.name.clone().unwrap_or_default();
-        let country_line = match (&profile.country_code, &profile.country_name) {
-            (Some(code), Some(name)) => format!("{name} ({code})"),
-            (None, Some(name)) => name.clone(),
-            (Some(code), None) => code.clone(),
-            (None, None) => "—".into(),
+        // Compact 1-click filter pills
+        let pill = |label: &'static str, selected: bool, id: &'static str, on_pick: Box<dyn Fn(&mut ReviewApp, &mut Context<ReviewApp>)>| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(3.0))
+                .rounded_full()
+                .bg(rgb(if selected {
+                    theme::ACCENT
+                } else {
+                    theme::ROW_ALT
+                }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    theme::ACCENT
+                } else {
+                    theme::CARD_BORDER
+                }))
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if selected {
+                    theme::ACCENT_TEXT
+                } else {
+                    theme::TEXT_SECONDARY
+                }))
+                .cursor_pointer()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    on_pick(app, cx);
+                }))
+                .child(label)
         };
 
-        div()
-            .p_4()
-            .rounded_xl()
-            .bg(rgb(theme::CARD_BG))
-            .border_1()
-            .border_color(rgb(theme::CARD_BORDER))
+        let filters = div()
             .flex()
-            .items_center()
-            .gap_5()
+            .flex_col()
+            .gap_1()
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_4()
-                    .min_w(px(260.0))
-                    .child(avatar_el)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .truncate()
-                                            .child(profile.username.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .rounded_full()
-                                            .bg(rgb(0x2e8540))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(rgb(0xffffff))
-                                            .child("✓"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .truncate()
-                                    .child(if full_name.is_empty() {
-                                        " ".into()
-                                    } else {
-                                        full_name
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .truncate()
-                                    .child(country_line),
-                            ),
-                    ),
+                    .gap(px(5.0))
+                    .child(pill("All", self.dashboard.time_filter == TimeFilter::All, "flt-tc-all", Box::new(|a, cx| { a.dashboard.time_filter = TimeFilter::All; cx.notify(); })))
+                    .child(pill("Bullet", self.dashboard.time_filter == TimeFilter::Bullet, "flt-tc-bullet", Box::new(|a, cx| { a.dashboard.time_filter = TimeFilter::Bullet; cx.notify(); })))
+                    .child(pill("Blitz", self.dashboard.time_filter == TimeFilter::Blitz, "flt-tc-blitz", Box::new(|a, cx| { a.dashboard.time_filter = TimeFilter::Blitz; cx.notify(); })))
+                    .child(pill("Rapid", self.dashboard.time_filter == TimeFilter::Rapid, "flt-tc-rapid", Box::new(|a, cx| { a.dashboard.time_filter = TimeFilter::Rapid; cx.notify(); })))
+                    .child(pill("Daily", self.dashboard.time_filter == TimeFilter::Daily, "flt-tc-daily", Box::new(|a, cx| { a.dashboard.time_filter = TimeFilter::Daily; cx.notify(); }))),
             )
             .child(
                 div()
-                    .w(px(1.0))
-                    .h(px(64.0))
-                    .bg(rgb(theme::CARD_DIVIDER)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_4()
-                    .child(rating_tile("Bullet", profile.bullet, RatingIcon::Bullet))
-                    .child(rating_tile("Blitz", profile.blitz, RatingIcon::Blitz))
-                    .child(rating_tile("Rapid", profile.rapid, RatingIcon::Rapid)),
-            )
-            .into_any_element()
-    }
-
-    fn dashboard_games_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.dashboard.games.len();
-        let fetched_user = self
-            .dashboard
-            .profile
-            .as_ref()
-            .map(|p| p.username.as_str())
-            .unwrap_or("");
-        let mut list = div().flex().flex_col().gap_2();
-
-        if self.dashboard.profile.is_none() && !self.dashboard.loading {
-            list = list.child(
-                div()
-                    .p_5()
-                    .rounded_xl()
-                    .bg(rgb(theme::CARD_BG))
-                    .border_1()
-                    .border_color(rgb(theme::CARD_BORDER))
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Enter a Chess.com username above and click Fetch to load the last 10 games."),
+                    .gap(px(5.0))
+                    .child(pill("Any color", self.dashboard.color_filter == ColorFilter::All, "flt-col-all", Box::new(|a, cx| { a.dashboard.color_filter = ColorFilter::All; cx.notify(); })))
+                    .child(pill("White", self.dashboard.color_filter == ColorFilter::White, "flt-col-w", Box::new(|a, cx| { a.dashboard.color_filter = ColorFilter::White; cx.notify(); })))
+                    .child(pill("Black", self.dashboard.color_filter == ColorFilter::Black, "flt-col-b", Box::new(|a, cx| { a.dashboard.color_filter = ColorFilter::Black; cx.notify(); })))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(theme::CARD_DIVIDER)))
+                    .child(pill("Any result", self.dashboard.result_filter == ResultFilter::All, "flt-res-all", Box::new(|a, cx| { a.dashboard.result_filter = ResultFilter::All; cx.notify(); })))
+                    .child(pill("Win", self.dashboard.result_filter == ResultFilter::Win, "flt-res-w", Box::new(|a, cx| { a.dashboard.result_filter = ResultFilter::Win; cx.notify(); })))
+                    .child(pill("Loss", self.dashboard.result_filter == ResultFilter::Loss, "flt-res-l", Box::new(|a, cx| { a.dashboard.result_filter = ResultFilter::Loss; cx.notify(); })))
+                    .child(pill("Draw", self.dashboard.result_filter == ResultFilter::Draw, "flt-res-d", Box::new(|a, cx| { a.dashboard.result_filter = ResultFilter::Draw; cx.notify(); })))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(theme::CARD_DIVIDER)))
+                    .child(pill("All", self.dashboard.analyzed_filter == AnalyzedFilter::All, "flt-an-all", Box::new(|a, cx| { a.dashboard.analyzed_filter = AnalyzedFilter::All; cx.notify(); })))
+                    .child(pill("Analyzed", self.dashboard.analyzed_filter == AnalyzedFilter::Analyzed, "flt-an-yes", Box::new(|a, cx| { a.dashboard.analyzed_filter = AnalyzedFilter::Analyzed; cx.notify(); })))
+                    .child(pill("Unanalyzed", self.dashboard.analyzed_filter == AnalyzedFilter::Unanalyzed, "flt-an-no", Box::new(|a, cx| { a.dashboard.analyzed_filter = AnalyzedFilter::Unanalyzed; cx.notify(); }))),
             );
-        } else if self.dashboard.profile.is_some() && count == 0 && !self.dashboard.loading {
+
+        let mut list = div().flex().flex_col().gap_2();
+        if merged_count == 0 && !self.dashboard.loading {
             list = list.child(
                 div()
                     .p_5()
@@ -794,39 +1778,57 @@ impl ReviewApp {
                     .border_color(rgb(theme::CARD_BORDER))
                     .text_sm()
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("No recent games found for this player."),
+                    .child(if self.dashboard.settings.home_username.is_none() {
+                        "Enter your Chess.com username above to load and save your games."
+                    } else {
+                        "No games found for this player."
+                    }),
+            );
+        } else if filtered.is_empty() && !self.dashboard.loading {
+            list = list.child(
+                div()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(rgb(theme::CARD_BG))
+                    .border_1()
+                    .border_color(rgb(theme::CARD_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("No games match the selected filters."),
             );
         } else {
-            for game in &self.dashboard.games {
+            for game in filtered {
                 let game_id = game.id.clone();
                 let click_id = game_id.clone();
                 let analyze_id = game_id.clone();
+                let remove_id = game_id.clone();
                 let selected = self.dashboard.selected_game_id.as_deref() == Some(&game_id);
                 let analysis_state = self.dashboard.analyses.get(&game_id);
                 let supported = game.is_supported();
-                let player_is_white = game.white_username.eq_ignore_ascii_case(fetched_user);
-                let player_side = if player_is_white {
-                    Color::White
-                } else {
-                    Color::Black
+                let player_side = game.color_for_player(viewer).unwrap_or(Color::White);
+                let result_text = game.result_for_player(viewer);
+
+                let (result_bg, result_ink) = match result_text {
+                    "Win" => (theme::SAGE_SOFT, theme::ACCENT),
+                    "Loss" => (theme::ERROR_BG, theme::ERROR_TEXT),
+                    _ => (theme::ROW_ALT, theme::TEXT_SECONDARY),
                 };
 
                 let white_label = format_player_with_rating(&game.white_username, game.white_rating);
                 let black_label = format_player_with_rating(&game.black_username, game.black_rating);
 
-                let result_bg = match game.white_won {
-                    Some(true) => theme::SAGE_SOFT,
-                    Some(false) => theme::SURFACE_MUTED,
-                    None => theme::ROW_ALT,
-                };
-                let result_ink = match game.white_won {
-                    Some(true) => theme::ACCENT,
-                    _ => theme::TEXT_PRIMARY,
-                };
+                let is_active_job =
+                    self.dashboard.active_engine_game_id.as_deref() == Some(game_id.as_str());
+                let is_queued = self.dashboard.engine_queue.iter().any(|id| id == &game_id);
+                let is_completed = analysis_state.is_some_and(|st| st.completed);
 
                 let (btn_label, btn_disabled) = if !supported {
                     ("Unsupported", true)
-                } else if analysis_state.is_some_and(|st| st.completed) {
+                } else if is_active_job {
+                    ("Analyzing…", true)
+                } else if is_queued {
+                    ("Queued", true)
+                } else if is_completed {
                     ("Review", false)
                 } else {
                     ("Analyze", false)
@@ -836,16 +1838,10 @@ impl ReviewApp {
                     .id(SharedString::from(format!("dash-analyze-{game_id}")))
                     .flex_shrink_0()
                     .px_3()
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(if btn_disabled {
-                        theme::CARD_BORDER
-                    } else if selected {
-                        theme::SAGE_SELECTED_BORDER
-                    } else {
-                        theme::CARD_BORDER
-                    }))
+                    .border_color(rgb(theme::CARD_BORDER))
                     .bg(rgb(if btn_disabled {
                         theme::ROW_ALT
                     } else {
@@ -870,7 +1866,11 @@ impl ReviewApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |app, _, _, cx| {
                             cx.stop_propagation();
-                            app.analyze_dashboard_game(analyze_id.clone(), cx);
+                            if is_completed {
+                                app.view_dashboard_game(&analyze_id, cx);
+                            } else {
+                                app.analyze_dashboard_game(analyze_id.clone(), cx);
+                            }
                         }));
                 }
 
@@ -898,21 +1898,25 @@ impl ReviewApp {
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.dashboard.selected_game_id = Some(click_id.clone());
                         cx.notify();
-                    }))
+                    }));
+                if selected {
+                    card = card.border_l_4().border_color(rgb(theme::ACCENT));
+                }
+                card = card
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(piece_token(Piece::Pawn, player_side, 18.0)),
+                                    .child(piece_token(Piece::Pawn, player_side, 17.0)),
                             )
                             .child(
                                 div()
@@ -941,7 +1945,7 @@ impl ReviewApp {
                                 div()
                                     .flex_shrink_0()
                                     .w(px(46.0))
-                                    .py(px(4.0))
+                                    .py(px(3.0))
                                     .rounded_md()
                                     .bg(rgb(result_bg))
                                     .flex()
@@ -950,12 +1954,12 @@ impl ReviewApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(result_ink))
-                                    .child(game.result_label.clone()),
+                                    .child(result_text),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .w(px(84.0))
+                                    .w(px(80.0))
                                     .flex()
                                     .flex_col()
                                     .items_start()
@@ -975,10 +1979,28 @@ impl ReviewApp {
                                             .child(game.date_display.clone()),
                                     ),
                             )
-                            .child(analyze_btn),
+                            .child(analyze_btn)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("dash-remove-{game_id}")))
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .hover(|s| {
+                                        s.bg(rgb(theme::ERROR_BG)).text_color(rgb(theme::ERROR_TEXT))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.remove_saved_game(&remove_id, cx);
+                                    }))
+                                    .child("×"),
+                            ),
                     );
 
-                // Subtle inline status line when already analyzed, errored, or unsupported.
                 if let Some(st) = analysis_state {
                     if let Some((done, total)) = st.progress {
                         let frac = if total == 0 {
@@ -1014,21 +2036,29 @@ impl ReviewApp {
                                 ),
                         );
                     } else if let Some(acc) = st.accuracy {
+                        let (l_label, l_val, r_label, r_val) = if is_own {
+                            if player_side == Color::White {
+                                ("You", acc.white, "Opponent", acc.black)
+                            } else {
+                                ("You", acc.black, "Opponent", acc.white)
+                            }
+                        } else {
+                            ("W", acc.white, "B", acc.black)
+                        };
                         card = card.child(
                             div()
-                                .pl(px(34.0))
+                                .pl(px(28.0))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::ACCENT))
                                 .child(format!(
-                                    "Accuracy (est.): W {:.1}% · B {:.1}%",
-                                    acc.white, acc.black
+                                    "Accuracy (est.): {l_label} {l_val:.1}% · {r_label} {r_val:.1}%"
                                 )),
                         );
                     } else if let Some(err) = &st.error {
                         card = card.child(
                             div()
-                                .pl(px(34.0))
+                                .pl(px(28.0))
                                 .text_xs()
                                 .text_color(rgb(theme::ERROR_TEXT))
                                 .child(err.clone()),
@@ -1037,7 +2067,7 @@ impl ReviewApp {
                 } else if !supported {
                     card = card.child(
                         div()
-                            .pl(px(34.0))
+                            .pl(px(28.0))
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
                             .child(game.unsupported_reason().unwrap_or_default()),
@@ -1050,294 +2080,44 @@ impl ReviewApp {
 
         div()
             .flex_1()
-            .min_w(px(330.0))
-            .max_w(px(500.0))
+            .min_w(px(360.0))
+            .max_w(px(540.0))
+            .h_full()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap_3()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(format!("Recent Games ({count})")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Latest games from Chess.com, newest first."),
-                    ),
-            )
-            .child(list)
-    }
-
-    fn dashboard_saved_games_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.dashboard.saved_games.len();
-        let mut header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(format!("Your Games ({count})")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Fetched games saved locally across restarts."),
-                    ),
-            );
-
-        if count > 0 {
-            header = header.child(
-                div()
-                    .id("clear-saved-games-btn")
-                    .px_3()
-                    .py(px(5.0))
-                    .rounded_md()
-                    .bg(rgb(theme::ROW_ALT))
-                    .border_1()
-                    .border_color(rgb(theme::CARD_BORDER))
-                    .hover(|style| style.bg(rgb(theme::ERROR_BG)).text_color(rgb(theme::ERROR_TEXT)))
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|app, _, _, cx| app.clear_saved_games(cx)))
-                    .child("Clear all"),
-            );
-        }
-
-        let mut list = div().flex().flex_wrap().gap_3();
-        if count == 0 {
-            list = list.child(
-                div()
-                    .w_full()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(rgb(theme::CARD_BG))
-                    .border_1()
-                    .border_color(rgb(theme::CARD_BORDER))
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("No saved games yet. Games fetched from Chess.com are saved here automatically."),
-            );
-        } else {
-            for game in &self.dashboard.saved_games {
-                let game_id = game.id.clone();
-                let click_id = game_id.clone();
-                let analyze_id = game_id.clone();
-                let remove_id = game_id.clone();
-                let selected = self.dashboard.selected_game_id.as_deref() == Some(&game_id);
-                let analysis_state = self.dashboard.analyses.get(&game_id);
-                let supported = game.is_supported();
-                let result_bg = match game.white_won {
-                    Some(true) => theme::SAGE_SOFT,
-                    Some(false) => theme::SURFACE_MUTED,
-                    None => theme::ROW_ALT,
-                };
-                let (btn_label, btn_disabled) = if !supported {
-                    ("Unsupported", true)
-                } else if analysis_state.is_some_and(|st| st.completed) {
-                    ("Review", false)
-                } else {
-                    ("Analyze", false)
-                };
-
-                let mut analyze_btn = div()
-                    .id(SharedString::from(format!("saved-analyze-{game_id}")))
-                    .px_2()
-                    .py(px(4.0))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme::CARD_BORDER))
-                    .bg(rgb(if btn_disabled {
-                        theme::ROW_ALT
-                    } else {
-                        theme::CARD_BG
-                    }))
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(if btn_disabled {
-                        theme::TEXT_MUTED
-                    } else {
-                        theme::TEXT_PRIMARY
-                    }))
-                    .child(btn_label);
-                if !btn_disabled {
-                    analyze_btn = analyze_btn
-                        .hover(|style| {
-                            style
-                                .bg(rgb(theme::ACCENT))
-                                .text_color(rgb(theme::ACCENT_TEXT))
-                                .border_color(rgb(theme::ACCENT))
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            cx.stop_propagation();
-                            app.analyze_dashboard_game(analyze_id.clone(), cx);
-                        }));
-                }
-
-                let mut card = div()
-                    .id(SharedString::from(format!("saved-game-{game_id}")))
-                    .w(px(310.0))
-                    .p_3()
-                    .rounded_xl()
-                    .bg(rgb(if selected {
-                        theme::SAGE_SOFT
-                    } else {
-                        theme::CARD_BG
-                    }))
-                    .border_1()
-                    .border_color(rgb(if selected {
-                        theme::SAGE_SELECTED_BORDER
-                    } else {
-                        theme::CARD_BORDER
-                    }))
-                    .flex()
-                    .flex_col()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(theme::SAGE_SELECTED_BORDER)))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.dashboard.selected_game_id = Some(click_id.clone());
-                        cx.notify();
-                    }))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .truncate()
-                                            .child(format_player_with_rating(
-                                                &game.white_username,
-                                                game.white_rating,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .truncate()
-                                            .child(format_player_with_rating(
-                                                &game.black_username,
-                                                game.black_rating,
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2()
-                                    .py(px(3.0))
-                                    .rounded_md()
-                                    .bg(rgb(result_bg))
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(game.result_label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("saved-remove-{game_id}")))
-                                    .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .hover(|style| {
-                                        style
-                                            .bg(rgb(theme::ERROR_BG))
-                                            .text_color(rgb(theme::ERROR_TEXT))
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        cx.stop_propagation();
-                                        app.remove_saved_game(&remove_id, cx);
-                                    }))
-                                    .child("×"),
-                            ),
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(if is_own {
+                                format!("Your Games ({merged_count})")
+                            } else {
+                                format!("Recent Games ({merged_count})")
+                            }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(rgb(theme::CARD_DIVIDER))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .truncate()
-                                    .child(format!(
-                                        "{} · {}",
-                                        game.time_control_display, game.date_display
-                                    )),
-                            )
-                            .child(analyze_btn),
-                    );
-
-                if let Some(acc) = analysis_state.and_then(|s| s.accuracy) {
-                    card = card.child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::ACCENT))
-                            .child(format!(
-                                "Accuracy (est.): W {:.1}% · B {:.1}%",
-                                acc.white, acc.black
-                            )),
-                    );
-                }
-
-                list = list.child(card);
-            }
-        }
-
-        div()
-            .w_full()
-            .pt_3()
-            .border_t_1()
-            .border_color(rgb(theme::CARD_DIVIDER))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(header)
-            .child(list)
+                    .child(batch_controls),
+            )
+            .child(div().flex_shrink_0().child(filters))
+            .child(
+                div()
+                    .id("dash-games-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .pr_1()
+                    .child(list),
+            )
     }
 
     fn dashboard_analysis_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1370,17 +2150,34 @@ impl ReviewApp {
                     div()
                         .text_sm()
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Select a game and click Analyze to open it in the Analysis view with Stockfish."),
+                        .child("Select a game and click Analyze to evaluate it inline with Stockfish."),
                 )
                 .into_any_element();
         };
 
-        let fetched_user = self
+        let is_own = self.dashboard.is_viewing_own_games();
+        let viewer = self
             .dashboard
-            .profile
-            .as_ref()
-            .map(|p| p.username.as_str())
+            .viewed_username
+            .as_deref()
+            .or(self.dashboard.settings.home_username.as_deref())
             .unwrap_or("");
+        let viewer_side = game.color_for_player(viewer);
+        let white_display = if is_own && viewer_side == Some(Color::White) {
+            "You"
+        } else if is_own && viewer_side == Some(Color::Black) {
+            "Opponent"
+        } else {
+            game.white_username.as_str()
+        };
+        let black_display = if is_own && viewer_side == Some(Color::Black) {
+            "You"
+        } else if is_own && viewer_side == Some(Color::White) {
+            "Opponent"
+        } else {
+            game.black_username.as_str()
+        };
+
         let analysis_state = self.dashboard.analyses.get(&game.id);
         let status_pill = match analysis_state {
             Some(st) if st.completed => ("Completed ✓", theme::SAGE_SOFT, theme::NOTICE_TEXT),
@@ -1389,12 +2186,12 @@ impl ReviewApp {
             _ => ("Not analyzed", theme::ROW_ALT, theme::TEXT_MUTED),
         };
 
-        let white_avatar = if game.white_username.eq_ignore_ascii_case(fetched_user) {
+        let white_avatar = if game.white_username.eq_ignore_ascii_case(viewer) {
             self.dashboard.avatar.clone()
         } else {
             None
         };
-        let black_avatar = if game.black_username.eq_ignore_ascii_case(fetched_user) {
+        let black_avatar = if game.black_username.eq_ignore_ascii_case(viewer) {
             self.dashboard.avatar.clone()
         } else {
             None
@@ -1408,9 +2205,7 @@ impl ReviewApp {
             .map(|st| {
                 st.results
                     .iter()
-                    .map(|entry| {
-                        entry.as_ref().map(|a| super::panels::compressed_eval_unit(a))
-                    })
+                    .map(|entry| entry.as_ref().map(super::panels::compressed_eval_unit))
                     .collect()
             })
             .unwrap_or_default();
@@ -1491,17 +2286,21 @@ impl ReviewApp {
         let view_id = game.id.clone();
         let copy_pgn = game.pgn.clone();
         let analyze_id = game.id.clone();
-        let show_analyze_cta =
-            game.is_supported() && !analysis_state.is_some_and(|s| s.completed);
+        let show_analyze_cta = game.is_supported()
+            && !analysis_state.is_some_and(|s| s.completed || s.progress.is_some());
 
         let mut card = div()
+            .id("dash-analysis-scroll")
             .flex_1()
             .min_w(px(360.0))
+            .h_full()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
             .p_5()
             .rounded_xl()
             .bg(rgb(theme::CARD_BG))
             .border_1()
-            .border_color(rgb(theme::CARD_BORDER))
+            .border_color(rgb(theme::SAGE_SELECTED_BORDER))
             .flex()
             .flex_col()
             .gap_4()
@@ -1554,7 +2353,7 @@ impl ReviewApp {
                     .justify_between()
                     .gap_3()
                     .child(matchup_player_block(
-                        &game.white_username,
+                        white_display,
                         game.white_rating,
                         white_accuracy,
                         white_avatar,
@@ -1576,7 +2375,7 @@ impl ReviewApp {
                             .child(game.result_label.replace('-', " – ")),
                     )
                     .child(matchup_player_block(
-                        &game.black_username,
+                        black_display,
                         game.black_rating,
                         black_accuracy,
                         black_avatar,
@@ -1584,6 +2383,41 @@ impl ReviewApp {
                         true,
                     )),
             );
+
+        if let Some((done, total)) = analysis_state.and_then(|s| s.progress) {
+            let frac = if total == 0 {
+                0.0
+            } else {
+                done as f32 / total as f32
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(theme::SURFACE_MUTED))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .rounded_full()
+                                    .bg(rgb(theme::ACCENT)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("{done}/{total}")),
+                    ),
+            );
+        }
 
         if let Some(err) = analysis_state.and_then(|s| s.error.as_deref()) {
             card = card.child(
@@ -1709,10 +2543,7 @@ impl ReviewApp {
                                     ),
                             )
                             .child(if total_plies > 0 {
-                                let mut axis = div()
-                                    .ml(px(44.0))
-                                    .relative()
-                                    .h(px(14.0));
+                                let mut axis = div().ml(px(44.0)).relative().h(px(14.0));
                                 for (ply, label) in ticks {
                                     let frac = super::panels::eval_graph_x_frac(ply, total_plies);
                                     axis = axis.child(
@@ -1737,12 +2568,12 @@ impl ReviewApp {
                     .flex()
                     .gap_3()
                     .child(player_error_card(
-                        &game.white_username,
+                        white_display,
                         &white_counts,
                         game.white_won == Some(true),
                     ))
                     .child(player_error_card(
-                        &game.black_username,
+                        black_display,
                         &black_counts,
                         game.white_won == Some(false),
                     )),
@@ -1817,174 +2648,57 @@ impl ReviewApp {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RatingIcon {
-    Bullet,
-    Blitz,
-    Rapid,
-}
-
-fn rating_tile(label: &'static str, rating: Option<u32>, icon: RatingIcon) -> impl IntoElement {
-    let icon_color = match icon {
-        RatingIcon::Bullet => 0xc79b22,
-        RatingIcon::Blitz => 0xd9732a,
-        RatingIcon::Rapid => 0x3b8a36,
-    };
-    let icon_canvas = canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
-            let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
-            match icon {
-                RatingIcon::Bullet => {
-                    let mut p = PathBuilder::fill();
-                    p.add_polygon(
-                        &[
-                            point(px(cx + 1.5), px(cy - 6.5)),
-                            point(px(cx - 4.0), px(cy + 0.5)),
-                            point(px(cx - 0.5), px(cy + 0.5)),
-                            point(px(cx - 1.5), px(cy + 6.5)),
-                            point(px(cx + 4.0), px(cy - 0.5)),
-                            point(px(cx + 0.5), px(cy - 0.5)),
-                        ],
-                        true,
-                    );
-                    if let Ok(path) = p.build() {
-                        window.paint_path(path, rgba(icon_color << 8 | 0xff));
-                    }
-                }
-                RatingIcon::Blitz => {
-                    let mut p = PathBuilder::fill();
-                    p.add_polygon(
-                        &[
-                            point(px(cx), px(cy - 6.5)),
-                            point(px(cx + 4.8), px(cy + 0.5)),
-                            point(px(cx + 3.2), px(cy + 5.5)),
-                            point(px(cx), px(cy + 6.8)),
-                            point(px(cx - 3.2), px(cy + 5.5)),
-                            point(px(cx - 4.8), px(cy + 0.5)),
-                        ],
-                        true,
-                    );
-                    if let Ok(path) = p.build() {
-                        window.paint_path(path, rgba(icon_color << 8 | 0xff));
-                    }
-                }
-                RatingIcon::Rapid => {
-                    let mut ring = PathBuilder::stroke(px(1.8));
-                    let pts: Vec<_> = (0..16)
-                        .map(|i| {
-                            let a = std::f32::consts::TAU * i as f32 / 16.0;
-                            point(px(cx + a.cos() * 5.2), px(cy + a.sin() * 5.2))
-                        })
-                        .collect();
-                    ring.add_polygon(&pts, true);
-                    if let Ok(path) = ring.build() {
-                        window.paint_path(path, rgba(icon_color << 8 | 0xff));
-                    }
-                    let mut hand = PathBuilder::stroke(px(1.6));
-                    hand.move_to(point(px(cx), px(cy)));
-                    hand.line_to(point(px(cx), px(cy - 3.2)));
-                    hand.move_to(point(px(cx), px(cy)));
-                    hand.line_to(point(px(cx + 2.6), px(cy + 1.0)));
-                    if let Ok(path) = hand.build() {
-                        window.paint_path(path, rgba(icon_color << 8 | 0xff));
-                    }
-                }
-            }
-        },
-    )
-    .w(px(16.0))
-    .h(px(16.0));
-
-    div()
-        .flex_1()
-        .min_w(px(110.0))
-        .max_w(px(180.0))
-        .px_4()
-        .py_3()
-        .rounded_xl()
-        .bg(rgb(theme::RATING_TILE_BG))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(icon_canvas)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child(label),
-                ),
-        )
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_PRIMARY))
-                .child(rating.map_or_else(|| "—".into(), |r| r.to_string())),
-        )
-}
-
 fn matchup_player_block(
-    username: &str,
+    name: &str,
     rating: Option<u32>,
     accuracy: Option<f64>,
     avatar: Option<Arc<Image>>,
     won: bool,
     align_right: bool,
 ) -> impl IntoElement {
-    let avatar_el = if let Some(image) = avatar {
-        img(image)
-            .flex_shrink_0()
-            .w(px(46.0))
-            .h(px(46.0))
+    let avatar_box = if let Some(img_data) = avatar {
+        img(img_data)
+            .w(px(40.0))
+            .h(px(40.0))
             .rounded_lg()
             .into_any_element()
     } else {
-        let initial = username
+        let initial = name
             .chars()
             .next()
             .unwrap_or('?')
             .to_ascii_uppercase()
             .to_string();
         div()
-            .flex_shrink_0()
-            .w(px(46.0))
-            .h(px(46.0))
+            .w(px(40.0))
+            .h(px(40.0))
             .rounded_lg()
-            .bg(rgb(theme::SAGE_SOFT))
+            .bg(rgb(theme::SURFACE_MUTED))
             .flex()
             .items_center()
             .justify_center()
-            .text_base()
+            .text_sm()
             .font_weight(gpui::FontWeight::BOLD)
-            .text_color(rgb(theme::ACCENT))
+            .text_color(rgb(theme::TEXT_SECONDARY))
             .child(initial)
             .into_any_element()
     };
 
     let name_line = if won {
-        format!("{} ♛", format_player_with_rating(username, rating))
+        format!("{} ♛", format_player_with_rating(name, rating))
     } else {
-        format_player_with_rating(username, rating)
+        format_player_with_rating(name, rating)
     };
-    let acc_line = match accuracy {
-        Some(value) => format!("Accuracy (est.)  {value:.1}%"),
-        None => "—".into(),
-    };
+    let acc_line = accuracy.map_or_else(
+        || "Not analyzed".into(),
+        |v| format!("Accuracy (est.): {v:.1}%"),
+    );
 
     let text_col = div()
-        .flex_1()
-        .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap(px(2.0))
+        .min_w(px(0.0))
         .child(
             div()
                 .text_sm()
@@ -1996,35 +2710,15 @@ fn matchup_player_block(
         .child(
             div()
                 .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(if accuracy.is_some() {
-                    theme::ACCENT
-                } else {
-                    theme::TEXT_MUTED
-                }))
-                .truncate()
+                .text_color(rgb(theme::TEXT_SECONDARY))
                 .child(acc_line),
         );
 
+    let row = div().flex().items_center().gap_2().flex_1().min_w(px(0.0));
     if align_right {
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_3()
-            .child(text_col.items_end())
-            .child(avatar_el)
+        row.justify_end().child(text_col).child(avatar_box)
     } else {
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(avatar_el)
-            .child(text_col)
+        row.child(avatar_box).child(text_col)
     }
 }
 
@@ -2041,20 +2735,20 @@ fn graph_mode_button(
     current: GraphMode,
     cx: &mut Context<ReviewApp>,
 ) -> impl IntoElement {
-    let active = mode == current;
+    let selected = mode == current;
     div()
-        .id(SharedString::from(format!("dash-graph-mode-{label}")))
+        .id(SharedString::from(format!("dash-mode-{label}")))
         .px_3()
         .py(px(3.0))
         .rounded_full()
-        .bg(rgb(if active {
+        .bg(rgb(if selected {
             theme::ACCENT
         } else {
             theme::SURFACE_MUTED
         }))
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(if active {
+        .text_color(rgb(if selected {
             theme::ACCENT_TEXT
         } else {
             theme::TEXT_SECONDARY
@@ -2138,23 +2832,24 @@ fn error_count_row(label: MoveLabel, title: &'static str, count: usize) -> impl 
 
 fn count_errors(
     game: &Game,
-    analyses: &[Option<engine::Analysis>],
+    results: &[Option<engine::Analysis>],
 ) -> (PlayerErrorCounts, PlayerErrorCounts) {
-    let assessments = move_labels::assess_game(&game.moves, &game.positions, analyses);
     let mut white = PlayerErrorCounts::default();
     let mut black = PlayerErrorCounts::default();
+    let assessments = move_labels::assess_game(&game.moves, &game.positions, results);
     for (ply, assessment) in assessments.into_iter().enumerate() {
         let Some(assessment) = assessment else {
             continue;
         };
-        let target = match game.positions[ply].side_to_move() {
-            Color::White => &mut white,
-            Color::Black => &mut black,
+        let counts = if game.positions[ply].side_to_move() == Color::White {
+            &mut white
+        } else {
+            &mut black
         };
         match assessment.label {
-            MoveLabel::Inaccuracy => target.inaccuracies += 1,
-            MoveLabel::Mistake => target.mistakes += 1,
-            MoveLabel::Blunder => target.blunders += 1,
+            MoveLabel::Inaccuracy => counts.inaccuracies += 1,
+            MoveLabel::Mistake => counts.mistakes += 1,
+            MoveLabel::Blunder => counts.blunders += 1,
             _ => {}
         }
     }
@@ -2163,19 +2858,85 @@ fn count_errors(
 
 fn collect_error_marks(
     game: &Game,
-    analyses: &[Option<engine::Analysis>],
+    results: &[Option<engine::Analysis>],
 ) -> Vec<(usize, Option<u32>)> {
-    let assessments = move_labels::assess_game(&game.moves, &game.positions, analyses);
+    let assessments = move_labels::assess_game(&game.moves, &game.positions, results);
     assessments
         .into_iter()
         .enumerate()
-        .filter_map(|(index, assessment)| {
-            let label = assessment?.label;
-            matches!(
-                label,
-                MoveLabel::Inaccuracy | MoveLabel::Mistake | MoveLabel::Blunder
-            )
-            .then_some((index + 1, Some(move_label_square_color(label))))
+        .map(|(ply, assessment)| {
+            let color = match assessment.map(|a| a.label) {
+                Some(MoveLabel::Inaccuracy) => Some(0xe6b422ff),
+                Some(MoveLabel::Mistake) => Some(0xe07b24ff),
+                Some(MoveLabel::Blunder) => Some(0xc93b32ff),
+                _ => None,
+            };
+            (ply + 1, color)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_game(id: &str, white: &str, black: &str, tc: &str, white_won: Option<bool>, end_time: Option<i64>) -> RecentGame {
+        RecentGame {
+            id: id.into(),
+            white_username: white.into(),
+            white_rating: Some(1500),
+            black_username: black.into(),
+            black_rating: Some(1480),
+            result_label: match white_won {
+                Some(true) => "1-0".into(),
+                Some(false) => "0-1".into(),
+                None => "½-½".into(),
+            },
+            white_won,
+            time_class: tc.into(),
+            time_control_display: format!("{tc} 3+0"),
+            date_display: "Dec 31, 2026".into(),
+            end_time,
+            rules: "chess".into(),
+            pgn: Some("1. e4 e5".into()),
+            url: None,
+        }
+    }
+
+    #[test]
+    fn merged_games_hides_other_players_saved_games_and_deduplicates() {
+        let mut st = DashboardState::default();
+        st.settings.home_username = Some("Me".into());
+        st.viewed_username = Some("me".into());
+        st.saved_games = vec![
+            mk_game("g1", "Me", "Opp1", "Blitz", Some(true), Some(100)),
+            mk_game("other", "Someone", "Else", "Rapid", Some(true), Some(200)),
+        ];
+        st.fetched_games = vec![
+            mk_game("g2", "Opp2", "me", "Rapid", Some(false), Some(300)),
+            mk_game("g1", "Me", "Opp1", "Blitz", Some(true), Some(100)),
+        ];
+        let merged = st.merged_games();
+        let ids: Vec<&str> = merged.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, vec!["g2", "g1"]);
+    }
+
+    #[test]
+    fn filters_apply_by_time_color_result_and_analyzed() {
+        let mut st = DashboardState::default();
+        st.settings.home_username = Some("Me".into());
+        st.viewed_username = Some("me".into());
+        st.fetched_games = vec![
+            mk_game("g1", "Me", "Opp1", "Blitz", Some(true), Some(300)),
+            mk_game("g2", "Opp2", "Me", "Rapid", Some(true), Some(200)),
+            mk_game("g3", "Me", "Opp3", "Blitz", None, Some(100)),
+        ];
+        st.time_filter = TimeFilter::Blitz;
+        assert_eq!(st.filtered_games().len(), 2);
+        st.result_filter = ResultFilter::Win;
+        assert_eq!(st.filtered_games().len(), 1);
+        assert_eq!(st.filtered_games()[0].id, "g1");
+        st.analyzed_filter = AnalyzedFilter::Analyzed;
+        assert_eq!(st.filtered_games().len(), 0);
+    }
 }

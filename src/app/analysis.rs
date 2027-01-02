@@ -68,6 +68,13 @@ impl ReviewApp {
         if !can_start_analysis(self.pgn_loaded, self.active_analysis_run_id) {
             return;
         }
+        if self.is_dashboard_engine_busy() {
+            self.analysis_error =
+                Some("Wait for or cancel the Dashboard analysis batch first.".into());
+            cx.notify();
+            return;
+        }
+        self.openings.cancel_engine_jobs();
         let cache_key = game_cache_key(&self.game);
         if let Some(results) = load_cached_analysis(&cache_key, self.game.positions.len()) {
             self.accuracy = calculate_game_accuracy(&self.game, &results);
