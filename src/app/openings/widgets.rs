@@ -283,9 +283,41 @@ pub(super) fn progress_ring(fraction: f32) -> impl IntoElement {
 }
 
 pub(super) fn progress_ring_sized(fraction: f32, size: f32) -> impl IntoElement {
+    progress_ring_styled(
+        fraction,
+        size,
+        theme::SAGE_SOFT << 8 | 0xff,
+        theme::ACCENT << 8 | 0xff,
+        theme::TEXT_PRIMARY,
+    )
+}
+
+pub(super) fn progress_ring_on_dark(fraction: f32, size: f32) -> impl IntoElement {
+    progress_ring_styled(
+        fraction,
+        size,
+        0x2e5846ff,
+        0x7cb074ff,
+        theme::SIDEBAR_TEXT,
+    )
+}
+
+fn progress_ring_styled(
+    fraction: f32,
+    size: f32,
+    track_rgba: u32,
+    arc_rgba: u32,
+    label_rgb: u32,
+) -> impl IntoElement {
     let frac = fraction.clamp(0.0, 1.0);
     let pct_label = format!("{}%", (frac * 100.0).round() as u32);
-    let stroke_w = if size >= 62.0 { 5.5 } else { 4.5 };
+    let stroke_w = if size >= 76.0 {
+        7.5
+    } else if size >= 62.0 {
+        5.5
+    } else {
+        4.5
+    };
     div()
         .relative()
         .flex_shrink_0()
@@ -302,7 +334,7 @@ pub(super) fn progress_ring_sized(fraction: f32, size: f32) -> impl IntoElement 
                     let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
                     let r = (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) / 2.0)
                         - stroke_w;
-                    let segments = 32;
+                    let segments = 40;
                     let track_pts: Vec<_> = (0..segments)
                         .map(|i| {
                             let a = std::f32::consts::TAU * i as f32 / segments as f32;
@@ -312,7 +344,7 @@ pub(super) fn progress_ring_sized(fraction: f32, size: f32) -> impl IntoElement 
                     let mut track = PathBuilder::stroke(px(stroke_w));
                     track.add_polygon(&track_pts, true);
                     if let Ok(path) = track.build() {
-                        window.paint_path(path, rgba(theme::SAGE_SOFT << 8 | 0xff));
+                        window.paint_path(path, rgba(track_rgba));
                     }
                     if frac > 0.005 {
                         let arc_steps = ((segments as f32 * frac).ceil() as usize).max(2);
@@ -328,7 +360,7 @@ pub(super) fn progress_ring_sized(fraction: f32, size: f32) -> impl IntoElement 
                             }
                         }
                         if let Ok(path) = arc.build() {
-                            window.paint_path(path, rgba(theme::ACCENT << 8 | 0xff));
+                            window.paint_path(path, rgba(arc_rgba));
                         }
                     }
                 },
@@ -340,9 +372,9 @@ pub(super) fn progress_ring_sized(fraction: f32, size: f32) -> impl IntoElement 
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(if size >= 76.0 { 16.0 } else { 12.0 }))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_PRIMARY))
+                .text_color(rgb(label_rgb))
                 .child(pct_label),
         )
 }

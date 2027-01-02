@@ -50,6 +50,20 @@ pub(super) enum HomeFilter {
     Eco(char),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum YourOpeningsTab {
+    Active,
+    ToReview,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum YourOpeningsSort {
+    MostRecent,
+    Progress,
+    Alphabetical,
+}
+
 
 #[derive(Clone, Debug)]
 struct SlideAnimation {
@@ -118,6 +132,8 @@ pub(super) struct OpeningTrainerState {
     pub search_focused: bool,
     home_filter: HomeFilter,
     home_show_all: bool,
+    your_openings_tab: YourOpeningsTab,
+    your_openings_sort: YourOpeningsSort,
     menu_open: bool,
     pub selected_square: Option<Square>,
     suppress_deselect: Option<Square>,
@@ -172,6 +188,8 @@ impl Default for OpeningTrainerState {
             search_focused: false,
             home_filter: HomeFilter::All,
             home_show_all: false,
+            your_openings_tab: YourOpeningsTab::Active,
+            your_openings_sort: YourOpeningsSort::MostRecent,
             menu_open: false,
             selected_square: None,
             suppress_deselect: None,
@@ -327,6 +345,20 @@ impl ReviewApp {
     pub(super) fn set_home_filter(&mut self, filter: HomeFilter, cx: &mut Context<Self>) {
         self.openings.home_filter = filter;
         self.openings.home_show_all = false;
+        cx.notify();
+    }
+
+    pub(super) fn set_your_openings_tab(&mut self, tab: YourOpeningsTab, cx: &mut Context<Self>) {
+        self.openings.your_openings_tab = tab;
+        cx.notify();
+    }
+
+    pub(super) fn cycle_your_openings_sort(&mut self, cx: &mut Context<Self>) {
+        self.openings.your_openings_sort = match self.openings.your_openings_sort {
+            YourOpeningsSort::MostRecent => YourOpeningsSort::Progress,
+            YourOpeningsSort::Progress => YourOpeningsSort::Alphabetical,
+            YourOpeningsSort::Alphabetical => YourOpeningsSort::MostRecent,
+        };
         cx.notify();
     }
 

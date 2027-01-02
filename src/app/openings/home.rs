@@ -1,13 +1,19 @@
-use super::{HomeFilter, TrainerScreen, color_label, widgets::progress_ring, widgets::progress_ring_sized};
+use super::{
+    HomeFilter, TrainerScreen, YourOpeningsSort, YourOpeningsTab, color_label,
+    widgets::{progress_ring, progress_ring_on_dark},
+};
 use crate::{
     app::{ReviewApp, board::piece_token, theme},
-    opening_trainer::{OpeningLine, OpeningTree, POPULAR_OPENINGS},
+    opening_trainer::{OpeningFamilySummary, OpeningLine, OpeningTree, POPULAR_OPENINGS},
 };
 use chess::{Color, Piece};
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, relative, rgb,
 };
+use std::collections::{BTreeMap, HashMap};
+
+const MILESTONE_TARGETS: [usize; 10] = [5, 10, 25, 50, 100, 150, 250, 500, 750, 1000];
 
 struct HomeFamilyInfo {
     family: String,
@@ -20,8 +26,7 @@ struct HomeFamilyInfo {
 fn catalog_families(tree: &'static OpeningTree) -> &'static [HomeFamilyInfo] {
     static CATALOG: std::sync::OnceLock<Vec<HomeFamilyInfo>> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| {
-        let mut by_family: std::collections::BTreeMap<String, Vec<&'static OpeningLine>> =
-            std::collections::BTreeMap::new();
+        let mut by_family: BTreeMap<String, Vec<&'static OpeningLine>> = BTreeMap::new();
         for line in &tree.lines {
             by_family.entry(line.family.clone()).or_default().push(line);
         }
@@ -52,7 +57,6 @@ fn catalog_families(tree: &'static OpeningTree) -> &'static [HomeFamilyInfo] {
                 }
             })
             .collect();
-        // Keep popular openings ranked first, then larger well-known repertoires.
         out.sort_by(|a, b| {
             let pop_rank = |name: &str| {
                 POPULAR_OPENINGS
@@ -85,10 +89,58 @@ fn format_move_preview(san_moves: &[String], max_plies: usize) -> String {
     parts.join(" ")
 }
 
+fn format_with_commas(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn milestone_stats(mastered: usize) -> (usize, usize) {
+    let earned = MILESTONE_TARGETS.iter().filter(|&&t| mastered >= t).count();
+    let next_target = MILESTONE_TARGETS
+        .iter()
+        .copied()
+        .find(|&t| t > mastered)
+        .unwrap_or(((mastered / 500) + 1) * 500);
+    (earned, next_target)
+}
+
+/// Arranges cards into uniform 4-column rows, padding the final row with empty spacers
+/// so cards never stretch unevenly across orphan rows.
+fn grid_rows_of_4(cards: Vec<AnyElement>) -> Vec<AnyElement> {
+    let mut rows = Vec::new();
+    let mut iter = cards.into_iter();
+    loop {
+        let mut row_items: Vec<AnyElement> = iter.by_ref().take(4).collect();
+        if row_items.is_empty() {
+            break;
+        }
+        while row_items.len() < 4 {
+            row_items.push(div().flex_1().min_w(px(0.0)).into_any_element());
+        }
+        rows.push(
+            div()
+                .w_full()
+                .flex()
+                .items_stretch()
+                .gap_3()
+                .children(row_items)
+                .into_any_element(),
+        );
+    }
+    rows
+}
 
 impl ReviewApp {
     // -----------------------------------------------------------------------
-    // Screen 1: Opening Trainer Home (full-width hub, 1-click access)
+    // Screen 1: Opening Trainer Home (matched to target Forest/Cream mockup)
     // -----------------------------------------------------------------------
     pub(super) fn openings_home_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.openings.search_query.clone();
@@ -101,25 +153,31 @@ impl ReviewApp {
         };
 
         let catalog = catalog_families(self.openings.tree);
+        let eco_by_family: HashMap<&str, &str> = catalog
+            .iter()
+            .map(|c| (c.family.as_str(), c.eco_min.as_str()))
+            .collect();
         let started = self.openings.progress.started_families(self.openings.tree);
-        let started_map: std::collections::HashMap<&str, &crate::opening_trainer::OpeningFamilySummary> =
+        let started_map: HashMap<&str, &OpeningFamilySummary> =
             started.iter().map(|s| (s.family.as_str(), s)).collect();
 
-        // Real aggregate stats across started openings & bundled catalog.
+        // Real aggregate stats.
         let total_mastered: usize = started.iter().map(|s| s.completed).sum();
         let total_started_lines: usize = started.iter().map(|s| s.total).sum();
-        let started_white = started
-            .iter()
-            .filter(|s| s.preferred_color == Color::White)
-            .count();
-        let started_black = started
-            .iter()
-            .filter(|s| s.preferred_color == Color::Black)
-            .count();
-        let total_catalog_lines = self.openings.tree.lines.len();
         let total_catalog_families = catalog.len();
+        let mastered_pct = if total_started_lines == 0 {
+            0.0
+        } else {
+            total_mastered as f32 / total_started_lines as f32
+        };
+        let (milestones_earned, next_milestone_target) = milestone_stats(total_mastered);
+        let milestone_frac = if next_milestone_target == 0 {
+            0.0
+        } else {
+            (total_mastered as f32 / next_milestone_target as f32).clamp(0.0, 1.0)
+        };
 
-        // 1. Header row with title on left + search bar with dropdown on right.
+        // 1. Header row: title/subtitle on left, search pill on right.
         let search_border = if self.openings.search_focused {
             theme::ACCENT
         } else {
@@ -148,14 +206,10 @@ impl ReviewApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded_full()
-                    .bg(rgb(theme::SAGE_SOFT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(piece_token(Piece::Knight, Color::Black, 18.0)),
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("⌕"),
             )
             .child(
                 div()
@@ -197,19 +251,12 @@ impl ReviewApp {
             );
         }
 
-        let search_wrap = div()
-            .flex_shrink_0()
-            .w(px(420.0))
-            .flex()
-            .flex_col()
-            .child(search_bar);
-
         let search_dropdown = show_dropdown.then(|| {
             let mut dropdown = div()
                 .absolute()
-                .top(px(76.0))
+                .top(px(74.0))
                 .right(px(32.0))
-                .w(px(420.0))
+                .w(px(400.0))
                 .rounded_xl()
                 .overflow_hidden()
                 .bg(rgb(theme::CARD_BG))
@@ -298,7 +345,6 @@ impl ReviewApp {
         let header = div()
             .w_full()
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_4()
@@ -318,35 +364,234 @@ impl ReviewApp {
                         div()
                             .text_sm()
                             .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child("Jump back into a repertoire or click any opening to start drilling."),
+                            .child("Build, train and master your opening repertoire."),
                     ),
             )
-            .child(search_wrap);
+            .child(div().flex_shrink_0().w(px(380.0)).child(search_bar));
 
-        // 2. Compact KPI stats strip (real data from ProgressStore + bundled catalog).
-        let stat_card = |label: &'static str, value: String, hint: String| {
+        // 2. Top 2-column band: Deep Forest Hero Card (left) + Your Progress Card (right).
+        let (hero_family, hero_color, hero_completed, hero_total, hero_started) =
+            if let Some(top) = started.first() {
+                (
+                    top.family.clone(),
+                    top.preferred_color,
+                    top.completed,
+                    top.total,
+                    true,
+                )
+            } else {
+                let fallback = POPULAR_OPENINGS[0].to_string();
+                let count = self.openings.tree.lines_in_family(&fallback).len();
+                let color = self.openings.progress.preferred_color(&fallback);
+                (fallback, color, 0, count, false)
+            };
+        let hero_pct = if hero_total == 0 {
+            0.0
+        } else {
+            hero_completed as f32 / hero_total as f32
+        };
+        let hero_next_line = self.openings.tree.next_line_in_family(
+            &hero_family,
+            None,
+            hero_color,
+            &self.openings.progress,
+        );
+        let hero_next_label = hero_next_line
+            .map(|l| format!("Next: {} · {}", l.eco, l.variation))
+            .unwrap_or_else(|| "Review your mastered variations".into());
+        let hero_moves = hero_next_line
+            .map(|l| format_move_preview(&l.san_moves, 6))
+            .unwrap_or_default();
+        let hero_continue_fam = hero_family.clone();
+        let hero_toggle_fam = hero_family.clone();
+        let hero_tree_fam = hero_family.clone();
+
+        let hero_card = div()
+            .relative()
+            .flex_1()
+            .min_w(px(440.0))
+            .overflow_hidden()
+            .p_5()
+            .rounded_2xl()
+            .bg(rgb(0x133829))
+            .border_1()
+            .border_color(rgb(0x1e4d3a))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(progress_ring_on_dark(hero_pct, 78.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div().flex().child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgb(0x23523e))
+                                        .border_1()
+                                        .border_color(rgb(0x3a6e56))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xd4ebd2))
+                                        .child(if hero_started {
+                                            "▸ Continue Learning"
+                                        } else {
+                                            "▸ Start Learning"
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::SIDEBAR_TEXT))
+                                    .child(hero_family),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0xc7dacb))
+                                    .child(hero_next_label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(0x9fb8a7))
+                                    .child(hero_moves),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("ot-hero-continue")
+                            .flex_grow(1.5)
+                            .flex_shrink(1.0)
+                            .flex_basis(px(0.0))
+                            .h(px(40.0))
+                            .px_5()
+                            .rounded_xl()
+                            .bg(rgb(theme::CARD_BG))
+                            .border_1()
+                            .border_color(rgb(0xe8e2d5))
+                            .hover(|s| s.bg(rgb(0xf0ebe1)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.open_family_lesson(&hero_continue_fam, cx);
+                            }))
+                            .child(if hero_started {
+                                "▸ Continue Training"
+                            } else {
+                                "▸ Start Training"
+                            })
+                            .child("→"),
+                    )
+                    .child(
+                        div()
+                            .id("ot-hero-switch-side")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(40.0))
+                            .px_4()
+                            .rounded_xl()
+                            .bg(rgb(0x1a4432))
+                            .border_1()
+                            .border_color(rgb(0x5c8c75))
+                            .hover(|s| s.bg(rgb(0x245640)).border_color(rgb(0x83b49b)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::SIDEBAR_TEXT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.toggle_home_family_color(&hero_toggle_fam, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(11.0))
+                                    .h(px(11.0))
+                                    .rounded_full()
+                                    .bg(rgb(if hero_color == Color::White {
+                                        theme::SIDEBAR_TEXT
+                                    } else {
+                                        0x0d2119
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(0xc7dacb)),
+                            )
+                            .child(format!("Play {}", color_label(hero_color))),
+                    )
+                    .child(
+                        div()
+                            .id("ot-hero-tree")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(40.0))
+                            .px_4()
+                            .rounded_xl()
+                            .bg(rgb(0x1a4432))
+                            .border_1()
+                            .border_color(rgb(0x5c8c75))
+                            .hover(|s| s.bg(rgb(0x245640)).border_color(rgb(0x83b49b)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::SIDEBAR_TEXT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.open_opening_tree(&hero_tree_fam, TrainerScreen::Home, None, cx);
+                            }))
+                            .child("View Variations"),
+                    ),
+            );
+
+        let kpi_col = |value: String, label: &'static str| {
             div()
                 .flex_1()
-                .min_w(px(190.0))
-                .px_5()
-                .py_4()
-                .rounded_2xl()
-                .bg(rgb(theme::CARD_BG))
-                .border_1()
-                .border_color(rgb(theme::CARD_BORDER))
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .items_center()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_2xl()
+                        .text_lg()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(rgb(theme::TEXT_PRIMARY))
                         .child(value),
@@ -355,255 +600,298 @@ impl ReviewApp {
                     div()
                         .text_xs()
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child(hint),
+                        .child(label),
                 )
         };
 
-        let mastered_pct = if total_started_lines == 0 {
-            0
-        } else {
-            ((total_mastered as f32 / total_started_lines as f32) * 100.0).round() as usize
-        };
-        let stats_row = div()
+        let progress_summary_card = div()
+            .flex_shrink_0()
+            .w(px(396.0))
+            .p_4()
+            .rounded_2xl()
+            .bg(rgb(theme::CARD_BG))
+            .border_1()
+            .border_color(rgb(theme::CARD_BORDER))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Your Progress"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(format!(
+                                        "{} / {} lines",
+                                        format_with_commas(total_mastered),
+                                        format_with_commas(total_started_lines)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(theme::SURFACE_MUTED))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(mastered_pct.clamp(0.0, 1.0)))
+                                    .rounded_full()
+                                    .bg(rgb(theme::ACCENT)),
+                            ),
+                    )
+                    .child(
+                        div().w_full().flex().justify_end().child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!(
+                                    "{}% completed",
+                                    (mastered_pct * 100.0).round() as usize
+                                )),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(kpi_col(format!("{}", started.len()), "Active openings"))
+                    .child(div().w(px(1.0)).h(px(34.0)).bg(rgb(theme::CARD_DIVIDER)))
+                    .child(kpi_col(format!("{total_catalog_families}"), "In repertoire"))
+                    .child(div().w(px(1.0)).h(px(34.0)).bg(rgb(theme::CARD_DIVIDER)))
+                    .child(kpi_col(format!("{milestones_earned}"), "Milestones")),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .rounded_xl()
+                    .bg(rgb(0xf9f3e2))
+                    .border_1()
+                    .border_color(rgb(0xebe0bf))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
+                            .bg(rgb(0xf2d992))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0x8a5f12))
+                            .child("★"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Next Milestone"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(format!("Master {next_milestone_target} lines")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(40.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(rgb(0xe8e0c7))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(milestone_frac))
+                                    .rounded_full()
+                                    .bg(rgb(theme::ACCENT)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("{total_mastered} / {next_milestone_target}")),
+                    ),
+            );
+
+        let top_band = div()
             .w_full()
             .flex()
-            .flex_wrap()
+            .items_stretch()
             .gap_4()
-            .child(stat_card(
-                "Lines mastered",
-                if total_started_lines == 0 {
-                    "0".into()
-                } else {
-                    format!("{total_mastered} / {total_started_lines}")
-                },
-                if total_started_lines == 0 {
-                    "Complete 2 clean practice runs per line".into()
-                } else {
-                    format!("{mastered_pct}% of your active repertoires")
-                },
-            ))
-            .child(stat_card(
-                "Active openings",
-                format!("{}", started.len()),
-                format!("{started_white} White · {started_black} Black"),
-            ))
-            .child(stat_card(
-                "Offline repertoire library",
-                format!("{total_catalog_families}"),
-                format!("{total_catalog_lines} variations bundled locally"),
-            ));
+            .child(hero_card)
+            .child(progress_summary_card);
 
-        // 3. Hero "Up next — continue where you left off" banner (when user has started openings).
-        let hero_card = started.first().map(|top| {
-            let family = top.family.clone();
-            let tree_family = family.clone();
-            let toggle_family = family.clone();
-            let pct = if top.total == 0 {
-                0.0
-            } else {
-                top.completed as f32 / top.total as f32
-            };
-            let next_line = self.openings.tree.next_line_in_family(
-                &family,
-                None,
-                top.preferred_color,
-                &self.openings.progress,
-            );
-            let next_line_label = next_line
-                .map(|l| format!("{} · {}", l.eco, l.variation))
-                .unwrap_or_else(|| "Review variations".into());
-            let next_moves = next_line
-                .map(|l| format_move_preview(&l.san_moves, 6))
-                .unwrap_or_default();
+        // 3. "Your Openings" section with Active / To Review / Completed tabs, Sort, and crisp 4-col grid.
+        let is_to_review = |s: &OpeningFamilySummary| {
+            self.openings
+                .tree
+                .lines_in_family(&s.family)
+                .into_iter()
+                .any(|l| {
+                    let p = self.openings.progress.get(&l.id, s.preferred_color);
+                    !p.completed && (p.total_runs > 0 || p.clean_streak > 0 || p.mistakes_total > 0)
+                })
+        };
+        let active_count = started
+            .iter()
+            .filter(|s| s.total == 0 || s.completed < s.total)
+            .count();
+        let review_count = started.iter().filter(|s| is_to_review(s)).count();
+        let completed_count = started
+            .iter()
+            .filter(|s| s.total > 0 && s.completed == s.total)
+            .count();
 
+        let active_tab = self.openings.your_openings_tab;
+        let tab_pill = |label: String, tab: YourOpeningsTab, id: &'static str| {
+            let selected = active_tab == tab;
             div()
-                .w_full()
-                .px_6()
-                .py_5()
-                .rounded_2xl()
-                .bg(rgb(theme::CARD_BG))
-                .border_1()
-                .border_color(rgb(theme::SAGE_SELECTED_BORDER))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_5()
-                        .flex_1()
-                        .min_w(px(260.0))
-                        .child(progress_ring_sized(pct, 68.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py(px(2.0))
-                                                .rounded_full()
-                                                .bg(rgb(theme::SAGE_SOFT))
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(theme::ACCENT))
-                                                .child("Up next"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(theme::TEXT_MUTED))
-                                                .child(format!(
-                                                    "{} · {} of {} lines mastered",
-                                                    color_label(top.preferred_color),
-                                                    top.completed,
-                                                    top.total
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xl()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(family.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child(format!("Next: {next_line_label}")),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .child(next_moves),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("ot-hero-switch-side")
-                                .px_4()
-                                .py(px(10.0))
-                                .rounded_xl()
-                                .bg(rgb(theme::ROW_ALT))
-                                .border_1()
-                                .border_color(rgb(theme::CARD_BORDER))
-                                .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.toggle_home_family_color(&toggle_family, cx);
-                                }))
-                                .child(piece_token(Piece::Pawn, top.preferred_color, 16.0))
-                                .child(format!("Play {}", color_label(top.preferred_color))),
-                        )
-                        .child(
-                            div()
-                                .id("ot-hero-tree")
-                                .px_4()
-                                .py(px(10.0))
-                                .rounded_xl()
-                                .bg(rgb(theme::ROW_ALT))
-                                .border_1()
-                                .border_color(rgb(theme::CARD_BORDER))
-                                .hover(|s| {
-                                    s.bg(rgb(theme::SAGE_SOFT))
-                                        .border_color(rgb(theme::SAGE_SELECTED_BORDER))
-                                })
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::ACCENT))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.open_opening_tree(&tree_family, TrainerScreen::Home, None, cx);
-                                }))
-                                .child("View Variations"),
-                        )
-                        .child(
-                            div()
-                                .id("ot-hero-continue")
-                                .px_6()
-                                .py(px(10.0))
-                                .rounded_xl()
-                                .bg(rgb(theme::ACCENT))
-                                .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(theme::ACCENT_TEXT))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.open_family_lesson(&family, cx);
-                                }))
-                                .child("Continue →"),
-                        ),
-                )
-        });
-
-        // 4. "Your progress" cards for all started openings (entire card is 1-click).
-        let progress_section = (!started.is_empty()).then(|| {
-            let mut grid = div().w_full().flex().flex_wrap().gap_4();
-            for summary in &started {
-                let family = summary.family.clone();
-                let click_family = family.clone();
-                let tree_family = family.clone();
-                let toggle_family = family.clone();
-                let pct = if summary.total == 0 {
-                    0.0
+                .id(id)
+                .px_3()
+                .py(px(6.0))
+                .rounded_full()
+                .bg(rgb(if selected {
+                    theme::ACCENT
                 } else {
-                    summary.completed as f32 / summary.total as f32
-                };
-                let next_var = self
-                    .openings
-                    .tree
-                    .next_line_in_family(
-                        &family,
-                        None,
-                        summary.preferred_color,
-                        &self.openings.progress,
-                    )
-                    .map(|l| l.variation.clone())
-                    .unwrap_or_default();
-                let eco = catalog
-                    .iter()
-                    .find(|c| c.family == family)
-                    .map(|c| c.eco_min.clone())
-                    .unwrap_or_default();
-                grid = grid.child(
+                    theme::CARD_BG
+                }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    theme::ACCENT
+                } else {
+                    theme::CARD_BORDER
+                }))
+                .hover(|s| {
+                    s.bg(rgb(if selected {
+                        theme::ACCENT_HOVER
+                    } else {
+                        theme::SAGE_SOFT
+                    }))
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if selected {
+                    theme::ACCENT_TEXT
+                } else {
+                    theme::TEXT_SECONDARY
+                }))
+                .cursor_pointer()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.set_your_openings_tab(tab, cx);
+                }))
+                .child(label)
+        };
+
+        let sort_label = match self.openings.your_openings_sort {
+            YourOpeningsSort::MostRecent => "Sort: Most Recent ▾",
+            YourOpeningsSort::Progress => "Sort: Progress ▾",
+            YourOpeningsSort::Alphabetical => "Sort: A–Z ▾",
+        };
+
+        let your_openings_section = (!started.is_empty()).then(|| {
+            let mut filtered: Vec<&OpeningFamilySummary> = started
+                .iter()
+                .filter(|s| match active_tab {
+                    YourOpeningsTab::Active => s.total == 0 || s.completed < s.total,
+                    YourOpeningsTab::ToReview => is_to_review(s),
+                    YourOpeningsTab::Completed => s.total > 0 && s.completed == s.total,
+                })
+                .collect();
+
+            match self.openings.your_openings_sort {
+                YourOpeningsSort::MostRecent => {}
+                YourOpeningsSort::Progress => filtered.sort_by(|a, b| {
+                    let pa = if a.total == 0 {
+                        0.0
+                    } else {
+                        a.completed as f32 / a.total as f32
+                    };
+                    let pb = if b.total == 0 {
+                        0.0
+                    } else {
+                        b.completed as f32 / b.total as f32
+                    };
+                    pb.total_cmp(&pa).then_with(|| a.family.cmp(&b.family))
+                }),
+                YourOpeningsSort::Alphabetical => filtered.sort_by(|a, b| a.family.cmp(&b.family)),
+            }
+
+            let cards: Vec<AnyElement> = filtered
+                .into_iter()
+                .map(|summary| {
+                    let family = summary.family.clone();
+                    let click_family = family.clone();
+                    let tree_family = family.clone();
+                    let pct = if summary.total == 0 {
+                        0.0
+                    } else {
+                        summary.completed as f32 / summary.total as f32
+                    };
+                    let next_var = self
+                        .openings
+                        .tree
+                        .next_line_in_family(
+                            &family,
+                            None,
+                            summary.preferred_color,
+                            &self.openings.progress,
+                        )
+                        .map(|l| l.variation.clone())
+                        .unwrap_or_default();
+                    let eco = eco_by_family
+                        .get(family.as_str())
+                        .copied()
+                        .unwrap_or("")
+                        .to_string();
+
                     div()
-                        .id(SharedString::from(format!("ot-prog-card-{click_family}")))
+                        .id(SharedString::from(format!("ot-yo-card-{click_family}")))
                         .flex_1()
-                        .min_w(px(300.0))
-                        .max_w(px(460.0))
-                        .p_4()
-                        .rounded_2xl()
+                        .min_w(px(0.0))
+                        .p(px(14.0))
+                        .rounded_xl()
                         .bg(rgb(theme::CARD_BG))
                         .border_1()
                         .border_color(rgb(theme::CARD_BORDER))
@@ -611,7 +899,7 @@ impl ReviewApp {
                         .cursor_pointer()
                         .flex()
                         .flex_col()
-                        .gap_3()
+                        .gap(px(10.0))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.open_family_lesson(&click_family, cx);
                         }))
@@ -640,7 +928,7 @@ impl ReviewApp {
                                                         .text_sm()
                                                         .font_weight(gpui::FontWeight::BOLD)
                                                         .text_color(rgb(theme::TEXT_PRIMARY))
-                                                        .child(family.clone()),
+                                                        .child(family),
                                                 )
                                                 .child(
                                                     div()
@@ -676,7 +964,7 @@ impl ReviewApp {
                         .child(
                             div()
                                 .w_full()
-                                .h(px(6.0))
+                                .h(px(5.0))
                                 .rounded_full()
                                 .bg(rgb(theme::SURFACE_MUTED))
                                 .overflow_hidden()
@@ -690,75 +978,91 @@ impl ReviewApp {
                         )
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("ot-prog-side-{toggle_family}")))
+                                        .id(SharedString::from(format!("ot-yo-tree-{tree_family}")))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .h(px(30.0))
                                         .px_2()
-                                        .py(px(4.0))
-                                        .rounded_md()
+                                        .rounded_lg()
                                         .bg(rgb(theme::ROW_ALT))
-                                        .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+                                        .border_1()
+                                        .border_color(rgb(theme::CARD_BORDER))
+                                        .hover(|s| {
+                                            s.bg(rgb(theme::SAGE_SOFT))
+                                                .border_color(rgb(theme::SAGE_SELECTED_BORDER))
+                                        })
                                         .flex()
                                         .items_center()
-                                        .gap_1()
+                                        .justify_center()
                                         .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |app, _, _, cx| {
                                             cx.stop_propagation();
-                                            app.toggle_home_family_color(&toggle_family, cx);
+                                            app.open_opening_tree(
+                                                &tree_family,
+                                                TrainerScreen::Home,
+                                                None,
+                                                cx,
+                                            );
                                         }))
-                                        .child(piece_token(
-                                            Piece::Pawn,
-                                            summary.preferred_color,
-                                            14.0,
-                                        ))
-                                        .child(color_label(summary.preferred_color)),
+                                        .child("View Variations"),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .h(px(30.0))
+                                        .px_2()
+                                        .rounded_lg()
+                                        .bg(rgb(theme::ACCENT))
+                                        .border_1()
+                                        .border_color(rgb(theme::ACCENT))
+                                        .hover(|s| {
+                                            s.bg(rgb(theme::ACCENT_HOVER))
+                                                .border_color(rgb(theme::ACCENT_HOVER))
+                                        })
                                         .flex()
                                         .items_center()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("ot-prog-tree-{tree_family}")))
-                                                .px_2()
-                                                .py(px(4.0))
-                                                .rounded_md()
-                                                .bg(rgb(theme::ROW_ALT))
-                                                .hover(|s| s.bg(rgb(theme::SAGE_SOFT)))
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    app.open_opening_tree(
-                                                        &tree_family,
-                                                        TrainerScreen::Home,
-                                                        None,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("View Variations"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(rgb(theme::ACCENT))
-                                                .child("Continue →"),
-                                        ),
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::ACCENT_TEXT))
+                                        .child("Continue →"),
                                 ),
-                        ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let mut body = div().w_full().flex().flex_col().gap_3();
+            if cards.is_empty() {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .p_6()
+                        .rounded_2xl()
+                        .bg(rgb(theme::CARD_BG))
+                        .border_1()
+                        .border_color(rgb(theme::CARD_BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("No openings in this tab yet."),
                 );
+            } else {
+                body = body.children(grid_rows_of_4(cards));
             }
+
             div()
                 .w_full()
                 .flex()
@@ -766,34 +1070,78 @@ impl ReviewApp {
                 .gap_3()
                 .child(
                     div()
+                        .w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child("Your progress"),
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child("Your Openings"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(tab_pill(
+                                            format!("Active ({active_count})"),
+                                            YourOpeningsTab::Active,
+                                            "ot-yo-tab-active",
+                                        ))
+                                        .child(tab_pill(
+                                            format!("To Review ({review_count})"),
+                                            YourOpeningsTab::ToReview,
+                                            "ot-yo-tab-review",
+                                        ))
+                                        .child(tab_pill(
+                                            format!("Completed ({completed_count})"),
+                                            YourOpeningsTab::Completed,
+                                            "ot-yo-tab-completed",
+                                        )),
+                                ),
                         )
                         .child(
                             div()
+                                .id("ot-yo-sort")
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded_lg()
+                                .bg(rgb(theme::CARD_BG))
+                                .border_1()
+                                .border_color(rgb(theme::CARD_BORDER))
+                                .hover(|s| s.bg(rgb(theme::ROW_ALT)))
                                 .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Most recent first · click any card to resume"),
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.cycle_your_openings_sort(cx);
+                                }))
+                                .child(sort_label),
                         ),
                 )
-                .child(grid)
+                .child(body)
         });
 
-        // 5. Browse & filter repertoire section (1-click filters, always populated).
+        // 4. "Browse Openings" section — clean uniform 4-column cards, zero text collision.
         let active_filter = self.openings.home_filter;
         let filter_pill = |label: &'static str, filter: HomeFilter, id: &'static str| {
             let selected = active_filter == filter;
             div()
                 .id(id)
                 .px_3()
-                .py(px(6.0))
+                .py(px(5.0))
                 .rounded_full()
                 .bg(rgb(if selected {
                     theme::ACCENT
@@ -847,54 +1195,28 @@ impl ReviewApp {
             })
             .collect();
 
-        let page_limit = if self.openings.home_show_all { 60 } else { 15 };
+        let page_limit = if self.openings.home_show_all { 60 } else { 12 };
         let total_matches = matching.len();
         let shown = &matching[..total_matches.min(page_limit)];
 
-        let mut browse_grid = div().w_full().flex().flex_wrap().gap_3();
-        if shown.is_empty() {
-            browse_grid = browse_grid.child(
-                div()
-                    .w_full()
-                    .p_6()
-                    .rounded_2xl()
-                    .bg(rgb(theme::CARD_BG))
-                    .border_1()
-                    .border_color(rgb(theme::CARD_BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("No openings match the current filter."),
-            );
-        } else {
-            for info in shown {
+        let browse_cards: Vec<AnyElement> = shown
+            .iter()
+            .map(|info| {
                 let family = info.family.clone();
                 let click_family = family.clone();
-                let tree_family = family.clone();
                 let color = self.openings.progress.preferred_color(&family);
-                let started_info = started_map.get(family.as_str()).copied();
-                let pct = started_info
-                    .map(|s| {
-                        if s.total == 0 {
-                            0.0
-                        } else {
-                            s.completed as f32 / s.total as f32
-                        }
-                    })
-                    .unwrap_or(0.0);
+                let is_started = started_map.contains_key(family.as_str());
 
-                let mut card = div()
+                div()
                     .id(SharedString::from(format!("ot-browse-{family}")))
                     .flex_1()
-                    .min_w(px(250.0))
-                    .max_w(px(360.0))
-                    .p_4()
+                    .min_w(px(0.0))
+                    .px_4()
+                    .py_3()
                     .rounded_xl()
                     .bg(rgb(theme::CARD_BG))
                     .border_1()
-                    .border_color(rgb(if started_info.is_some() {
+                    .border_color(rgb(if is_started {
                         theme::SAGE_SELECTED_BORDER
                     } else {
                         theme::CARD_BORDER
@@ -909,24 +1231,26 @@ impl ReviewApp {
                     }))
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .min_w(px(0.0))
-                                    .child(piece_token(Piece::Pawn, color, 18.0))
+                                    .child(piece_token(Piece::Knight, color, 17.0))
                                     .child(
                                         div()
                                             .truncate()
                                             .text_sm()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(family.clone()),
+                                            .child(family),
                                     ),
                             )
                             .child(
@@ -944,122 +1268,50 @@ impl ReviewApp {
                     )
                     .child(
                         div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(info.preview_moves.clone()),
-                    );
-
-                if let Some(s) = started_info {
-                    card = card.child(
-                        div()
                             .w_full()
-                            .h(px(4.0))
-                            .rounded_full()
-                            .bg(rgb(theme::SURFACE_MUTED))
-                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
-                                    .h_full()
-                                    .w(relative(pct.clamp(0.0, 1.0)))
-                                    .rounded_full()
-                                    .bg(rgb(theme::ACCENT)),
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(info.preview_moves.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("→"),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(format!("{}/{} mastered", s.completed, s.total)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("ot-browse-tree-{tree_family}")))
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .hover(|s| s.text_color(rgb(theme::ACCENT)))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |app, _, _, cx| {
-                                                cx.stop_propagation();
-                                                app.open_opening_tree(
-                                                    &tree_family,
-                                                    TrainerScreen::Home,
-                                                    None,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("View Variations"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::ACCENT))
-                                            .child("Resume →"),
-                                    ),
-                            ),
-                    );
-                } else {
-                    card = card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!(
-                                        "{} · {} lines",
-                                        color_label(color),
-                                        info.line_count
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("ot-browse-tree-{tree_family}")))
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .hover(|s| s.text_color(rgb(theme::ACCENT)))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |app, _, _, cx| {
-                                                cx.stop_propagation();
-                                                app.open_opening_tree(
-                                                    &tree_family,
-                                                    TrainerScreen::Home,
-                                                    None,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("View Variations"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::ACCENT))
-                                            .child("Start →"),
-                                    ),
-                            ),
-                    );
-                }
-                browse_grid = browse_grid.child(card);
-            }
+                    .into_any_element()
+            })
+            .collect();
+
+        let mut browse_body = div().w_full().flex().flex_col().gap_3();
+        if browse_cards.is_empty() {
+            browse_body = browse_body.child(
+                div()
+                    .w_full()
+                    .p_6()
+                    .rounded_2xl()
+                    .bg(rgb(theme::CARD_BG))
+                    .border_1()
+                    .border_color(rgb(theme::CARD_BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("No openings match the current filter."),
+            );
+        } else {
+            browse_body = browse_body.children(grid_rows_of_4(browse_cards));
         }
 
         let mut browse_section = div()
@@ -1085,11 +1337,7 @@ impl ReviewApp {
                                     .text_base()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(if !started.is_empty() {
-                                        "Browse openings"
-                                    } else {
-                                        "Popular openings"
-                                    }),
+                                    .child("Browse Openings"),
                             )
                             .child(
                                 div()
@@ -1114,9 +1362,9 @@ impl ReviewApp {
                             .child(filter_pill("E", HomeFilter::Eco('E'), "ot-flt-e")),
                     ),
             )
-            .child(browse_grid);
+            .child(browse_body);
 
-        if total_matches > 15 {
+        if total_matches > 12 {
             let expanded = self.openings.home_show_all;
             browse_section = browse_section.child(
                 div().w_full().flex().justify_center().pt_1().child(
@@ -1140,7 +1388,7 @@ impl ReviewApp {
                         .child(if expanded {
                             "Show fewer".to_string()
                         } else {
-                            format!("Show more ({} more)", (total_matches - 15).min(45))
+                            format!("Show more ({} more)", (total_matches - 12).min(48))
                         }),
                 ),
             );
@@ -1154,11 +1402,11 @@ impl ReviewApp {
             .min_h(px(0.0))
             .h_full()
             .overflow_y_scroll()
-            .px_8()
-            .py_6()
+            .px_6()
+            .py_4()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap_4()
             .on_click(cx.listener(|app, _, _, cx| {
                 if app.openings.search_focused {
                     app.openings.search_focused = false;
@@ -1166,13 +1414,10 @@ impl ReviewApp {
                 }
             }))
             .child(header)
-            .child(stats_row);
+            .child(top_band);
 
-        if let Some(hero) = hero_card {
-            page = page.child(hero);
-        }
-        if let Some(prog) = progress_section {
-            page = page.child(prog);
+        if let Some(yo) = your_openings_section {
+            page = page.child(yo);
         }
         page = page.child(browse_section);
         if let Some(dd) = search_dropdown {
@@ -1180,5 +1425,4 @@ impl ReviewApp {
         }
         page
     }
-
 }
