@@ -971,7 +971,7 @@ impl ReviewApp {
             }))
             .child(self.dashboard_profile_strip(cx))
             .child(self.dashboard_player_input_panel(cx))
-            .child(self.dashboard_feedback_banner())
+            .child(self.dashboard_feedback_banner(cx))
             .child(self.dashboard_stat_tiles())
             .child(
                 div()
@@ -1560,29 +1560,87 @@ impl ReviewApp {
         row.into_any_element()
     }
 
-    fn dashboard_feedback_banner(&self) -> impl IntoElement {
+    fn dashboard_feedback_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(err) = &self.dashboard.error {
             return div()
-                .px_3()
-                .py_2()
+                .w_full()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .min_h(px(36.0))
                 .rounded_lg()
                 .bg(rgb(theme::ERROR_BG))
                 .border_1()
                 .border_color(rgb(0xe0b7b0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .text_xs()
                 .text_color(rgb(theme::ERROR_TEXT))
-                .child(err.clone())
+                .child(div().flex_1().min_w(px(0.0)).child(err.clone()))
+                .child(
+                    div()
+                        .id("dash-dismiss-error")
+                        .flex_shrink_0()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgb(theme::ERROR_TEXT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0xebd0c8)))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.dashboard.error = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child("×"),
+                )
                 .into_any_element();
         }
         if let Some(notice) = &self.dashboard.status_notice {
             return div()
-                .px_3()
-                .py_2()
+                .w_full()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .min_h(px(36.0))
                 .rounded_lg()
                 .bg(rgb(theme::NOTICE_BG))
+                .border_1()
+                .border_color(rgb(0xc6dcc6))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .text_xs()
                 .text_color(rgb(theme::NOTICE_TEXT))
-                .child(notice.clone())
+                .child(div().flex_1().min_w(px(0.0)).child(notice.clone()))
+                .child(
+                    div()
+                        .id("dash-dismiss-notice")
+                        .flex_shrink_0()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgb(theme::NOTICE_TEXT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0xcce2cc)))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.dashboard.status_notice = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child("×"),
+                )
                 .into_any_element();
         }
         div().into_any_element()
